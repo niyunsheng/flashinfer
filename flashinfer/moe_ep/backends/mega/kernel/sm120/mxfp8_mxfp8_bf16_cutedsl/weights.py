@@ -22,6 +22,7 @@ def preprocess_mega_weights(
     *,
     hidden_size: int,
     intermediate_size: int,
+    kernel_intermediate_size: int | None = None,
     kind: str = "mxfp8_e4m3",
     gate_up_clamp: float | None = None,
     activation_clamp: float | None = None,
@@ -32,10 +33,16 @@ def preprocess_mega_weights(
             f"SM120 W8A8 split kernel supports only kind='mxfp8_e4m3', got {kind!r}"
         )
     from flashinfer.moe_ep.shims.sm120.split_mxfp8_cutedsl import (
+        kernel_intermediate_size as resolve_k_inter,
         quantize_bf16_weights,
         transform_prequantized_weights,
     )
 
+    k_inter = (
+        resolve_k_inter(intermediate_size)
+        if kernel_intermediate_size is None
+        else int(kernel_intermediate_size)
+    )
     if isinstance(weights, PrequantizedMoEWeights):
         return transform_prequantized_weights(
             weights.w13,
@@ -44,12 +51,14 @@ def preprocess_mega_weights(
             weights.w2_scale,
             hidden=hidden_size,
             intermediate=intermediate_size,
+            kernel_intermediate=k_inter,
         )
     return quantize_bf16_weights(
         weights.w13,
         weights.w2,
         hidden=hidden_size,
         intermediate=intermediate_size,
+        kernel_intermediate=k_inter,
     )
 
 
@@ -63,6 +72,7 @@ def validate_transformed_mega_weights(
     from flashinfer.moe_ep.shims.sm120.split_mxfp8_cutedsl import (
         FP8_DTYPE,
         SCALE_DTYPE,
+        kernel_intermediate_size,
     )
 
     try:
@@ -71,9 +81,10 @@ def validate_transformed_mega_weights(
         raise ValueError(
             "transformed W8A8 weights must be ((fc1, sf1), (fc2, sf2))"
         ) from exc
+    k_inter = kernel_intermediate_size(intermediate_size)
     expected = (
-        ("fc1", fc1, (local_experts, 2 * intermediate_size, hidden_size)),
-        ("fc2", fc2, (local_experts, hidden_size, intermediate_size)),
+        ("fc1", fc1, (local_experts, 2 * k_inter, hidden_size)),
+        ("fc2", fc2, (local_experts, hidden_size, k_inter)),
     )
     for name, tensor, shape in expected:
         if (

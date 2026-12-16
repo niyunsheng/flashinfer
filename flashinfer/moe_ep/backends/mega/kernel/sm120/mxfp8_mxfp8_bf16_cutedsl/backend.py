@@ -5,16 +5,18 @@ from __future__ import annotations
 from typing import TYPE_CHECKING, Any
 
 import torch
+import torch.nn as nn
 
 from ......config import BootstrapConfig, FleetParams
 from ......core.kernel.base import MegaKernelBackend
 from ......core.kernel.registry import register_mega_kernel
 from ......core.runtime import sm120_mxfp8_cutedsl_runtime_requirements
 from ......core.validation.common import (
+    MoEEpConfigError,
     validate_mega_arch_sm120,
     validate_mega_fleet_params,
 )
-from ......weights import MoEWeightPack
+from ......weights import MoEWeightPack, PrequantizedMoEWeights
 from .config import Sm120_Mxfp8_Mxfp8_Bf16_Cutedsl_MegaMoeConfig
 from .staging import validate_forward_inputs
 from .weights import (
@@ -23,7 +25,7 @@ from .weights import (
 )
 
 if TYPE_CHECKING:
-    from ......tensors import MoEEpTensors
+    from ......tensors import EplbRouting, MoEEpTensors
     from flashinfer.moe_ep.shims.sm120.split_mxfp8_cutedsl import TransformedWeights
 
 
@@ -63,6 +65,11 @@ class Sm120Mxfp8CutedslMegaKernelBackend(MegaKernelBackend):
             raise ValueError(
                 f"sm120_mxfp8_mxfp8_bf16_cutedsl knobs must be None or dict; got {config.knobs!r}"
             )
+        from flashinfer.moe_ep.shims.sm120.split_mxfp8_cutedsl import (
+            kernel_intermediate_size,
+        )
+
+        self._kernel_intermediate = kernel_intermediate_size(config.intermediate_size)
 
     @classmethod
     def kernel_name(cls) -> str:
@@ -83,6 +90,22 @@ class Sm120Mxfp8CutedslMegaKernelBackend(MegaKernelBackend):
             alignment=32,
         )
 
+    def retains_master_weights(self, weights: MoEWeightPack) -> bool:
+        if isinstance(weights, PrequantizedMoEWeights):
+            if self._kernel_config.trainable:
+                raise MoEEpConfigError(
+                    "Sm120_Mxfp8_Mxfp8_Bf16_Cutedsl_MegaMoeConfig(trainable=True) "
+                    "requires unquantized BF16/FP16/FP32 weights, got PrequantizedMoEWeights"
+                )
+            return False
+        return bool(
+            self._kernel_config.trainable
+            or isinstance(weights.w13, nn.Parameter)
+            or isinstance(weights.w2, nn.Parameter)
+            or weights.w13.requires_grad
+            or weights.w2.requires_grad
+        )
+
     def preprocess_weights(
         self, weights: MoEWeightPack, fleet_params: FleetParams
     ) -> "TransformedWeights":
@@ -90,7 +113,27 @@ class Sm120Mxfp8CutedslMegaKernelBackend(MegaKernelBackend):
             weights,
             hidden_size=fleet_params.token_hidden_size,
             intermediate_size=self._kernel_config.intermediate_size,
+            kernel_intermediate_size=self._kernel_intermediate,
             kind=self._kernel_config.kind,
+        )
+
+    def refresh_transformed_weights_inplace(
+        self,
+        weights: MoEWeightPack,
+        transformed_weights: "TransformedWeights",
+        fleet_params: FleetParams,
+    ) -> "TransformedWeights":
+        from flashinfer.moe_ep.shims.sm120.split_mxfp8_cutedsl import (
+            quantize_bf16_weights_into,
+        )
+
+        return quantize_bf16_weights_into(
+            weights.w13,
+            weights.w2,
+            transformed_weights,
+            hidden=fleet_params.token_hidden_size,
+            intermediate=self._kernel_config.intermediate_size,
+            kernel_intermediate=self._kernel_intermediate,
         )
 
     def validate_transformed_weights(
@@ -121,7 +164,7 @@ class Sm120Mxfp8CutedslMegaKernelBackend(MegaKernelBackend):
                 num_topk=config.top_k,
                 num_total_experts=fleet_params.num_experts,
                 hidden=fleet_params.token_hidden_size,
-                intermediate=config.intermediate_size,
+                intermediate=self._kernel_intermediate,
                 gate_up_clamp=_effective_clamp(config),
                 data_parallel_size=config.data_parallel_size,
                 tensor_parallel_size=config.tensor_parallel_size,
@@ -196,18 +239,7 @@ class Sm120Mxfp8CutedslMegaKernelBackend(MegaKernelBackend):
             run_split_mega_moe,
         )
 
-        direct_output = (
-            output
-            if output is not None
-            and output.shape[0] >= workspace.config.max_tokens_per_rank
-            else None
-        )
-        if (
-            direct_output is not None
-            and torch.cuda.is_current_stream_capturing()
-            and not workspace._has_prepared_frontend(transformed_weights, direct_output)
-        ):
-            direct_output = None
+        direct_output = output if output is workspace.output else None
         full_output = run_split_mega_moe(
             workspace,
             transformed_weights,
@@ -218,6 +250,90 @@ class Sm120Mxfp8CutedslMegaKernelBackend(MegaKernelBackend):
             output.copy_(live)
             return output
         return live
+
+    def should_run_autograd(
+        self,
+        t: "MoEEpTensors",
+        master_weights: MoEWeightPack | None,
+        *,
+        quantize_input: bool,
+        return_workspace_view: bool,
+        direct_output: bool,
+        eplb_routing: "EplbRouting | None",
+    ) -> bool:
+        if not torch.is_grad_enabled():
+            return False
+        any_grad = (
+            t.hidden_states.requires_grad
+            or t.topk_weights.requires_grad
+            or (
+                master_weights is not None
+                and (
+                    master_weights.w13.requires_grad
+                    or master_weights.w2.requires_grad
+                )
+            )
+        )
+        if not any_grad:
+            return False
+        if torch.cuda.is_current_stream_capturing():
+            raise MoEEpConfigError(
+                "SM120 MXFP8 autograd forward cannot run inside raw CUDA stream capture"
+            )
+        if (
+            not quantize_input
+            or return_workspace_view
+            or direct_output
+            or eplb_routing is not None
+            or t.output is not None
+        ):
+            raise MoEEpConfigError(
+                "SM120 MXFP8 autograd forward requires quantize_input=True, "
+                "return_workspace_view=False, direct_output=False, eplb_routing=None, "
+                "and MoEEpTensors.output=None"
+            )
+        return True
+
+    def forward_autograd(
+        self,
+        t: "MoEEpTensors",
+        workspace: Any,
+        transformed_weights: "TransformedWeights",
+        master_weights: MoEWeightPack | None,
+        fleet_params: FleetParams,
+    ) -> torch.Tensor:
+        from flashinfer.moe_ep.shims.sm120.split_mxfp8_cutedsl import (
+            Sm120Mxfp8MegaMoEAutogradFn,
+            dequantize_transformed_weights_to_bf16,
+        )
+
+        if master_weights is not None:
+            w13 = master_weights.w13
+            w2 = master_weights.w2
+        else:
+            w13, w2 = dequantize_transformed_weights_to_bf16(
+                transformed_weights,
+                hidden=fleet_params.token_hidden_size,
+                intermediate=self._kernel_config.intermediate_size,
+                kernel_intermediate=self._kernel_intermediate,
+            )
+
+        return Sm120Mxfp8MegaMoEAutogradFn.apply(
+            t.hidden_states,
+            t.topk_weights,
+            w13,
+            w2,
+            t.topk_ids,
+            self,
+            workspace,
+            transformed_weights,
+            t,
+            self.ep_world_size,
+            self._ep_comm_group,
+            fleet_params.token_hidden_size,
+            self._kernel_config.intermediate_size,
+            _effective_clamp(self._kernel_config),
+        )
 
     def _workspace_pool_key(self, fleet_params: FleetParams) -> Any:
         from ......core.kernel.workspace_pool import knobs_pool_key
@@ -233,7 +349,7 @@ class Sm120Mxfp8CutedslMegaKernelBackend(MegaKernelBackend):
             fleet_params.max_tokens_per_rank,
             config.top_k,
             fleet_params.token_hidden_size,
-            config.intermediate_size,
+            self._kernel_intermediate,
             _effective_clamp(config),
             config.data_parallel_size,
             config.tensor_parallel_size,

@@ -897,10 +897,10 @@ class XnumaTransport:
         for _r, _d in enumerate(_shadow.numa_nodes):
             _dom_members.setdefault(_d, []).append(_r)
         _dom_keys = sorted(_dom_members.keys())
-        _my_dom_idx = _dom_keys.index(_shadow.numa_nodes[ME_RANK])
-        _my_pos = _dom_members[_shadow.numa_nodes[ME_RANK]].index(ME_RANK)
+        _my_dom_idx = _dom_keys.index(_shadow.numa_nodes[self.rank])
+        _my_pos = _dom_members[_shadow.numa_nodes[self.rank]].index(self.rank)
         _D_cnt = len(_dom_keys)
-        _S_cnt = len(_dom_members[_shadow.numa_nodes[ME_RANK]])
+        _S_cnt = len(_dom_members[_shadow.numa_nodes[self.rank]])
         _pace_order = []
         for _dd in range(1, _D_cnt):
             _td = _dom_keys[(_my_dom_idx + _dd) % _D_cnt]

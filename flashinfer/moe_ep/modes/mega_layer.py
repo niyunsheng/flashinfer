@@ -165,6 +165,17 @@ class MoEEpMegaLayer(nn.Module):
         self._weights: Optional[MoEWeightPack] = (
             weights if backend.transformed_weights is None else None
         )
+        self._master_weights: Optional[MoEWeightPack] = None
+        self._master_weight_sig: Optional[tuple[int, int, int, int]] = None
+        self._weights_dirty: bool = False
+        if self._weights is not None and self._kernel.retains_master_weights(
+            self._weights
+        ):
+            self._master_weights = self._weights
+            if isinstance(self._master_weights.w13, nn.Parameter):
+                self.w13 = self._master_weights.w13
+            if isinstance(self._master_weights.w2, nn.Parameter):
+                self.w2 = self._master_weights.w2
         self._transformed: Optional[Any] = None
         self._default_workspace_handle: MoEEpMegaWorkspace | None = None
         # Strong tracking is intentional: workspace create/destroy is an EP
@@ -202,16 +213,35 @@ class MoEEpMegaLayer(nn.Module):
             return None
         return self._kernel.batch_invariant_fingerprint(self._fleet_params)
 
+    @staticmethod
+    def _weight_version_signature(weights: MoEWeightPack) -> tuple[int, int, int, int]:
+        return (
+            weights.w13.data_ptr(),
+            weights.w13._version,
+            weights.w2.data_ptr(),
+            weights.w2._version,
+        )
+
+    def mark_weights_dirty(self) -> None:
+        """Mark retained master weights dirty so the next forward refreshes MXFP8 copies."""
+        self._weights_dirty = True
+
     def _preprocess_weights(self) -> None:
         if self._transformed is not None:
             return
-        assert self._weights is not None, (
+        source = self._weights if self._weights is not None else self._master_weights
+        assert source is not None, (
             "source weight pack was released but no transformed weights exist"
         )
         self._transformed = self._kernel.preprocess_weights(
-            self._weights, self._fleet_params
+            source, self._fleet_params
         )
         self._preprocessing_count += 1
+        if self._master_weights is not None:
+            self._master_weight_sig = self._weight_version_signature(
+                self._master_weights
+            )
+            self._weights_dirty = False
         self._weights = None
 
     def _ensure_workspace(self) -> Any:
@@ -583,6 +613,16 @@ class MoEEpMegaLayer(nn.Module):
                 )
             self._preprocess_weights()
         assert self._transformed is not None
+        if self._master_weights is not None:
+            cur_sig = self._weight_version_signature(self._master_weights)
+            if self._weights_dirty or cur_sig != self._master_weight_sig:
+                self._transformed = self._kernel.refresh_transformed_weights_inplace(
+                    self._master_weights,
+                    self._transformed,
+                    self._fleet_params,
+                )
+                self._master_weight_sig = cur_sig
+                self._weights_dirty = False
         return self._transformed
 
     def warmup(
@@ -1117,6 +1157,24 @@ class MoEEpMegaLayer(nn.Module):
             eplb_routing=eplb_routing,
             output_mode="view" if return_workspace_view else "copy",
         )
+        if kernel.should_run_autograd(
+            t,
+            self._master_weights,
+            quantize_input=quantize_input,
+            return_workspace_view=return_workspace_view,
+            direct_output=direct_output,
+            eplb_routing=eplb_routing,
+        ):
+            self._staged_kernel = kernel
+            self._staged_workspace = backend_workspace
+            self._staged_transformed = transformed_weights
+            return kernel.forward_autograd(
+                t,
+                backend_workspace,
+                transformed_weights,
+                self._master_weights,
+                fleet_params,
+            )
         output = t.output
         if output is None and not return_workspace_view:
             # Owned-output allocation must stay ahead of the staging round

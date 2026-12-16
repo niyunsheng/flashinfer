@@ -17,6 +17,12 @@ class Sm120_Mxfp8_Mxfp8_Bf16_Cutedsl_MegaMoeConfig:
     with ``MegaConfig.preprocess_weights=True`` (default) to quantize on the
     fly, or pass pre-quantized MXFP8 ``PrequantizedMoEWeights`` with plain E8M0
     scales to skip re-quantization.
+
+    Training support:
+    Set ``trainable=True`` (or pass ``nn.Parameter`` / ``requires_grad=True``
+    expert weights) to retain BF16 master weights, refresh MXFP8 forward weights
+    in-place after optimizer steps without invalidating graph pointer caches,
+    and enable SM120 MXFP8 Tensor Core backward propagation.
     """
 
     intermediate_size: int
@@ -33,3 +39,5 @@ class Sm120_Mxfp8_Mxfp8_Bf16_Cutedsl_MegaMoeConfig:
         "epi_warps", "standalone_warps", "reuse_dispatch_warps"
     ] = "epi_warps"
     knobs: dict | None = None
+    trainable: bool = False
+    recompute_activations: bool = True
