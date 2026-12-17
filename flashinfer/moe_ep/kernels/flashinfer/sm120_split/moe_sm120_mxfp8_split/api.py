@@ -72,7 +72,8 @@ from .jit_config import Sm120JitConfig
 # w12_n16 xnuma epilogue support, and p2p_split T<=16 160-CTA reset-barrier elision.
 # ABI56: fused single-kernel decode (B3, split_role="fused") for p2p_split T<=16
 # and pure-ratio L2 prefetch scaling.
-KERNEL_CACHE_ABI = 59
+# ABI60: optional training forward save_fc1_gate_up (bf16x2 pre-clamp gate/up + expert counts).
+KERNEL_CACHE_ABI = 60
 
 
 @dataclass(frozen=True)
@@ -147,6 +148,7 @@ class SplitKernelBuildOptions:
     k1_active_clusters: Optional[int] = None
     k2_active_clusters: Optional[int] = None
     ep_numa_split: bool = False
+    save_fc1_gate_up: bool = False
 
     def validate(self) -> None:
         cm, cn, ck = self.cluster_shape_mnk
@@ -456,6 +458,7 @@ def build_split_kernels(spec: MegaMoECompileSpec) -> SplitKernelBundle:
             jit_config=fused_jit,
             green_trace_role=0,
             ready_queue_done_sentinels=ready_queue_done_sentinels(config.total_sms),
+            save_fc1_gate_up=options.save_fc1_gate_up,
         )
         k_fused.fc1_utility_postprocess = True
         k_fused.fused_single_barrier_tail = True
@@ -553,6 +556,7 @@ def build_split_kernels(spec: MegaMoECompileSpec) -> SplitKernelBundle:
         dispatch_warp_count=spec.jit.dispatch_warp_count,
         jit_config=spec.jit,
         ready_queue_done_sentinels=ready_queue_done_sentinels(config.total_sms),
+        save_fc1_gate_up=options.save_fc1_gate_up,
     )
 
     k1 = build_sm120_dispatch_fc1_kernel(

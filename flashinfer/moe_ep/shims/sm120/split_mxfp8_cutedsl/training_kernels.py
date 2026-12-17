@@ -1153,10 +1153,537 @@ def grouped_mxfp8_dw_gemm_tiled(
     return out
 
 
+# ---------------------------------------------------------------------------
+# 8. Zero-Recompute Pool-Aligned Gather/Quant & Packed SwiGLU Backward Kernels
+# ---------------------------------------------------------------------------
+
+
+@triton.jit
+def _fused_gather_dy_quant_pool_bf16_kernel(
+    GU_ptr,
+    PoolSrcMeta_ptr,
+    PoolTopkW_ptr,
+    PtToURecv_ptr,
+    TilePoolStart_ptr,
+    TileValidM_ptr,
+    MPadRowKey_ptr,
+    GRowQ_ptr,
+    GRowSF_ptr,
+    GWColQ_ptr,
+    GWColSF_ptr,
+    D,
+    NUM_SRC_ROWS,
+    MAX_TOKENS,
+    stride_gum,
+    D_PAD: tl.constexpr,
+    IS_MULTI_RANK: tl.constexpr,
+    NEED_GW_COL: tl.constexpr,
+):
+    """Gather BF16 ``dY`` using K1 pool routing metadata and emit row & M-col MXFP8."""
+    cb = tl.program_id(0)
+    mb = tl.program_id(1)
+    t_id = tl.program_id(2)
+
+    pool_s = tl.load(TilePoolStart_ptr + t_id)
+    valid_m = tl.load(TileValidM_ptr + t_id)
+
+    in_tile_m = mb * 32 + tl.arange(0, 32)
+    m_valid = in_tile_m < valid_m
+    pool_rows = (pool_s + in_tile_m).to(tl.int64)
+    m_pad_rows = (t_id * 128 + in_tile_m).to(tl.int64)
+
+    offs_d = cb * 32 + tl.arange(0, 32)
+    d_valid = offs_d < D
+    d_cols64 = offs_d.to(tl.int64)
+    sf_stride: tl.constexpr = D_PAD // 32
+    m_col_offs = (mb * 32 + tl.arange(0, 32)).to(tl.int64)
+    col_rows = t_id.to(tl.int64) * D_PAD + d_cols64
+
+    if cb * 32 < D:
+        meta = tl.load(PoolSrcMeta_ptr + pool_rows, mask=m_valid, other=0)
+        src_tok = (meta & 0xFFFFFFFF).to(tl.int32)
+        if IS_MULTI_RANK:
+            src_rank = ((meta >> 48) & 0xFFFF).to(tl.int32)
+            row_key = tl.load(
+                PtToURecv_ptr
+                + src_rank.to(tl.int64) * MAX_TOKENS
+                + src_tok.to(tl.int64),
+                mask=m_valid,
+                other=NUM_SRC_ROWS,
+            )
+        else:
+            row_key = tl.where(m_valid, src_tok, NUM_SRC_ROWS)
+
+        if cb == 0:
+            tl.store(
+                MPadRowKey_ptr + m_pad_rows,
+                tl.where(m_valid, row_key, NUM_SRC_ROWS),
+            )
+
+        safe_r = tl.where(m_valid, row_key, 0).to(tl.int64)
+        g_tile = tl.load(
+            GU_ptr + safe_r[:, None] * stride_gum + d_cols64[None, :],
+            mask=m_valid[:, None] & d_valid[None, :],
+            other=0.0,
+        ).to(tl.float32)
+
+        gq_r, gsf_r = _quant32_e4m3(g_tile)
+        tl.store(GRowQ_ptr + m_pad_rows[:, None] * D_PAD + d_cols64[None, :], gq_r)
+        tl.store(GRowSF_ptr + m_pad_rows * sf_stride + cb, gsf_r)
+
+        if NEED_GW_COL:
+            w = tl.load(PoolTopkW_ptr + pool_rows, mask=m_valid, other=0.0).to(
+                tl.float32
+            )
+            gwq_c, gwsf_c = _quant32_e4m3(tl.trans(g_tile * w[:, None]))
+            tl.store(GWColQ_ptr + col_rows[:, None] * 128 + m_col_offs[None, :], gwq_c)
+            tl.store(GWColSF_ptr + col_rows * 4 + mb, gwsf_c)
+    else:
+        zero_q = tl.zeros((32, 32), dtype=tl.float8e4nv)
+        id_sf = tl.full((32,), 127, dtype=tl.uint8)
+        tl.store(GRowQ_ptr + m_pad_rows[:, None] * D_PAD + d_cols64[None, :], zero_q)
+        tl.store(GRowSF_ptr + m_pad_rows * sf_stride + cb, id_sf)
+        if NEED_GW_COL:
+            tl.store(GWColQ_ptr + col_rows[:, None] * 128 + m_col_offs[None, :], zero_q)
+            tl.store(GWColSF_ptr + col_rows * 4 + mb, id_sf)
+
+
+def fused_gather_dy_quant_pool_bf16(
+    g_u: torch.Tensor,
+    pool_src_meta: torch.Tensor,
+    pool_topk_w: torch.Tensor,
+    pt_to_urecv: torch.Tensor | None,
+    tile_pool_start: torch.Tensor,
+    tile_valid_m: torch.Tensor,
+    *,
+    num_src_rows: int,
+    max_tokens_per_rank: int,
+    max_tiles: int,
+    hidden: int,
+    need_gw_col: bool,
+) -> tuple[
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor | None,
+    torch.Tensor | None,
+]:
+    """Gather BF16 ``dY`` per K1 pool tile, populate ``m_pad_row_key``, and quantize to MXFP8."""
+    device = g_u.device
+    d_pad = round_up(hidden, 128)
+    m_pad = max_tiles * 128
+
+    m_pad_row_key = torch.empty((m_pad,), dtype=torch.int32, device=device)
+    g_row_q = torch.empty((m_pad, d_pad), dtype=FP8_DTYPE, device=device)
+    g_row_sf = torch.empty((m_pad, d_pad // 32), dtype=torch.uint8, device=device)
+    gw_col_q = (
+        torch.empty((max_tiles * d_pad, 128), dtype=FP8_DTYPE, device=device)
+        if need_gw_col
+        else None
+    )
+    gw_col_sf = (
+        torch.empty((max_tiles * d_pad, 4), dtype=torch.uint8, device=device)
+        if need_gw_col
+        else None
+    )
+
+    if max_tiles == 0:
+        return m_pad_row_key, g_row_q, g_row_sf, gw_col_q, gw_col_sf
+
+    is_multi_rank = pt_to_urecv is not None
+    dummy_q = g_row_q
+    dummy_sf = g_row_sf
+    grid = (d_pad // 32, 4, max_tiles)
+    _fused_gather_dy_quant_pool_bf16_kernel[grid](
+        g_u,
+        pool_src_meta,
+        pool_topk_w,
+        pt_to_urecv if is_multi_rank else tile_pool_start,
+        tile_pool_start,
+        tile_valid_m,
+        m_pad_row_key,
+        g_row_q,
+        g_row_sf,
+        gw_col_q if gw_col_q is not None else dummy_q,
+        gw_col_sf if gw_col_sf is not None else dummy_sf,
+        hidden,
+        num_src_rows,
+        max_tokens_per_rank,
+        stride_gum=g_u.stride(0),
+        D_PAD=d_pad,
+        IS_MULTI_RANK=is_multi_rank,
+        NEED_GW_COL=need_gw_col,
+        num_warps=4,
+    )
+    return m_pad_row_key, g_row_q, g_row_sf, gw_col_q, gw_col_sf
+
+
+@triton.jit
+def _fused_swiglu_bwd_packed_dual_quant_tiled_kernel(
+    GateUpPacked_ptr,
+    DTilde_ptr,
+    PoolTopkW_ptr,
+    PoolSrcMeta_ptr,
+    MPadRowKey_ptr,
+    TilePoolStart_ptr,
+    TileValidM_ptr,
+    DTopkRow_ptr,
+    DGURowQ_ptr,
+    DGURowSF_ptr,
+    ActColQ_ptr,
+    ActColSF_ptr,
+    DGUColQ_ptr,
+    DGUColSF_ptr,
+    stride_gum,
+    CLAMP_VAL,
+    TOP_K: tl.constexpr,
+    I: tl.constexpr,
+    I_PAD: tl.constexpr,
+    GU_PAD: tl.constexpr,
+    HAS_CLAMP: tl.constexpr,
+    NEED_DTOPK: tl.constexpr,
+    NEED_DX: tl.constexpr,
+    NEED_DW2: tl.constexpr,
+    NEED_DW13: tl.constexpr,
+):
+    """Unpack forward-saved ``bf16x2 (gate, up)``, run SwiGLU bwd, and emit dual-axis MXFP8."""
+    ib = tl.program_id(0)
+    mb = tl.program_id(1)
+    t_id = tl.program_id(2)
+
+    pool_s = tl.load(TilePoolStart_ptr + t_id)
+    valid_m = tl.load(TileValidM_ptr + t_id)
+
+    in_tile_m = mb * 32 + tl.arange(0, 32)
+    m_valid = in_tile_m < valid_m
+    pool_rows = (pool_s + in_tile_m).to(tl.int64)
+    m_pad_rows = (t_id * 128 + in_tile_m).to(tl.int64)
+    m_col_offs = (mb * 32 + tl.arange(0, 32)).to(tl.int64)
+    offs_i = ib * 32 + tl.arange(0, 32)
+    i_cols64 = offs_i.to(tl.int64)
+    gu_sf_stride: tl.constexpr = GU_PAD // 32
+    i_blocks: tl.constexpr = I // 32
+
+    if ib < i_blocks:
+        packed_i32 = tl.load(
+            GateUpPacked_ptr + pool_rows[:, None] * stride_gum + i_cols64[None, :],
+            mask=m_valid[:, None],
+            other=0,
+        )
+        packed_u32 = packed_i32.to(tl.uint32, bitcast=True)
+        gate = (packed_u32 << 16).to(tl.float32, bitcast=True)
+        up = (packed_u32 & 0xFFFF0000).to(tl.float32, bitcast=True)
+
+        dt = tl.load(
+            DTilde_ptr + m_pad_rows[:, None] * I_PAD + i_cols64[None, :],
+            mask=m_valid[:, None],
+            other=0.0,
+        ).to(tl.float32)
+
+        if HAS_CLAMP:
+            gate_c = tl.minimum(gate, CLAMP_VAL)
+            up_c = tl.minimum(tl.maximum(up, -CLAMP_VAL), CLAMP_VAL)
+            gate_m = (gate <= CLAMP_VAL).to(tl.float32)
+            up_m = ((up >= -CLAMP_VAL) & (up <= CLAMP_VAL)).to(tl.float32)
+        else:
+            gate_c = gate
+            up_c = up
+            gate_m = 1.0
+            up_m = 1.0
+
+        sig = tl.sigmoid(gate_c)
+        silu = gate_c * sig
+        act = tl.where(m_valid[:, None], silu * up_c, 0.0)
+
+        if NEED_DTOPK:
+            part_dtopk = tl.sum(dt * act, axis=1)
+            meta = tl.load(PoolSrcMeta_ptr + pool_rows, mask=m_valid, other=0)
+            src_topk = ((meta >> 32) & 0xFFFF).to(tl.int64)
+            row_key = tl.load(MPadRowKey_ptr + m_pad_rows, mask=m_valid, other=0).to(
+                tl.int64
+            )
+            tl.atomic_add(
+                DTopkRow_ptr + row_key * TOP_K + src_topk, part_dtopk, mask=m_valid
+            )
+
+        if NEED_DW2:
+            act_qc, act_sfc = _quant32_e4m3(tl.trans(act))
+            act_rows = t_id.to(tl.int64) * I_PAD + i_cols64
+            tl.store(
+                ActColQ_ptr + act_rows[:, None] * 128 + m_col_offs[None, :], act_qc
+            )
+            tl.store(ActColSF_ptr + act_rows * 4 + mb, act_sfc)
+
+        if NEED_DX or NEED_DW13:
+            w = tl.load(PoolTopkW_ptr + pool_rows, mask=m_valid, other=0.0).to(
+                tl.float32
+            )
+            d_act = w[:, None] * dt
+            d_up = tl.where(m_valid[:, None], d_act * silu * up_m, 0.0)
+            dsilu = sig * (1.0 + gate_c * (1.0 - sig))
+            d_gate = tl.where(m_valid[:, None], d_act * up_c * dsilu * gate_m, 0.0)
+
+            if NEED_DX:
+                dg_qr, dg_sfr = _quant32_e4m3(d_gate)
+                du_qr, du_sfr = _quant32_e4m3(d_up)
+                tl.store(
+                    DGURowQ_ptr + m_pad_rows[:, None] * GU_PAD + i_cols64[None, :],
+                    dg_qr,
+                )
+                tl.store(DGURowSF_ptr + m_pad_rows * gu_sf_stride + ib, dg_sfr)
+                tl.store(
+                    DGURowQ_ptr
+                    + m_pad_rows[:, None] * GU_PAD
+                    + (I + i_cols64)[None, :],
+                    du_qr,
+                )
+                tl.store(
+                    DGURowSF_ptr + m_pad_rows * gu_sf_stride + (i_blocks + ib), du_sfr
+                )
+
+            if NEED_DW13:
+                dg_qc, dg_sfc = _quant32_e4m3(tl.trans(d_gate))
+                du_qc, du_sfc = _quant32_e4m3(tl.trans(d_up))
+                dg_rows = t_id.to(tl.int64) * GU_PAD + i_cols64
+                du_rows = t_id.to(tl.int64) * GU_PAD + (I + i_cols64)
+                tl.store(
+                    DGUColQ_ptr + dg_rows[:, None] * 128 + m_col_offs[None, :], dg_qc
+                )
+                tl.store(DGUColSF_ptr + dg_rows * 4 + mb, dg_sfc)
+                tl.store(
+                    DGUColQ_ptr + du_rows[:, None] * 128 + m_col_offs[None, :], du_qc
+                )
+                tl.store(DGUColSF_ptr + du_rows * 4 + mb, du_sfc)
+    else:
+        zero_q = tl.zeros((32, 32), dtype=tl.float8e4nv)
+        id_sf = tl.full((32,), 127, dtype=tl.uint8)
+        if NEED_DW2:
+            act_rows = t_id.to(tl.int64) * I_PAD + i_cols64
+            tl.store(
+                ActColQ_ptr + act_rows[:, None] * 128 + m_col_offs[None, :], zero_q
+            )
+            tl.store(ActColSF_ptr + act_rows * 4 + mb, id_sf)
+        pad_idx = ib - i_blocks
+        for half in tl.static_range(0, 2):
+            gu_blk = 2 * i_blocks + pad_idx * 2 + half
+            if gu_blk < gu_sf_stride:
+                gu_cols = gu_blk * 32 + tl.arange(0, 32).to(tl.int64)
+                if NEED_DX:
+                    tl.store(
+                        DGURowQ_ptr + m_pad_rows[:, None] * GU_PAD + gu_cols[None, :],
+                        zero_q,
+                    )
+                    tl.store(DGURowSF_ptr + m_pad_rows * gu_sf_stride + gu_blk, id_sf)
+                if NEED_DW13:
+                    gu_rows = t_id.to(tl.int64) * GU_PAD + gu_cols
+                    tl.store(
+                        DGUColQ_ptr + gu_rows[:, None] * 128 + m_col_offs[None, :],
+                        zero_q,
+                    )
+                    tl.store(DGUColSF_ptr + gu_rows * 4 + mb, id_sf)
+
+
+def fused_swiglu_bwd_packed_dual_quant_tiled(
+    gate_up_packed: torch.Tensor,
+    d_tilde: torch.Tensor,
+    pool_topk_w: torch.Tensor,
+    pool_src_meta: torch.Tensor,
+    m_pad_row_key: torch.Tensor,
+    tile_pool_start: torch.Tensor,
+    tile_valid_m: torch.Tensor,
+    *,
+    num_dtopk_rows: int,
+    top_k: int,
+    max_tiles: int,
+    intermediate: int,
+    gate_up_clamp: float | None,
+    need_dtopk: bool,
+    need_dx: bool,
+    need_dw2: bool,
+    need_dw13: bool,
+) -> tuple[
+    torch.Tensor | None,
+    torch.Tensor | None,
+    torch.Tensor | None,
+    torch.Tensor | None,
+    torch.Tensor | None,
+    torch.Tensor | None,
+    torch.Tensor | None,
+]:
+    """Single-pass SwiGLU bwd from forward-saved ``bf16x2 (gate, up)`` + dual-axis MXFP8."""
+    device = d_tilde.device
+    i_pad = round_up(intermediate, 128)
+    gu_pad = round_up(2 * intermediate, 128)
+    m_pad = max_tiles * 128
+
+    dtopk_row = (
+        torch.zeros((num_dtopk_rows, top_k), dtype=torch.float32, device=device)
+        if need_dtopk
+        else None
+    )
+    dgu_row_q = (
+        torch.empty((m_pad, gu_pad), dtype=FP8_DTYPE, device=device)
+        if need_dx
+        else None
+    )
+    dgu_row_sf = (
+        torch.empty((m_pad, gu_pad // 32), dtype=torch.uint8, device=device)
+        if need_dx
+        else None
+    )
+    act_col_q = (
+        torch.empty((max_tiles * i_pad, 128), dtype=FP8_DTYPE, device=device)
+        if need_dw2
+        else None
+    )
+    act_col_sf = (
+        torch.empty((max_tiles * i_pad, 4), dtype=torch.uint8, device=device)
+        if need_dw2
+        else None
+    )
+    dgu_col_q = (
+        torch.empty((max_tiles * gu_pad, 128), dtype=FP8_DTYPE, device=device)
+        if need_dw13
+        else None
+    )
+    dgu_col_sf = (
+        torch.empty((max_tiles * gu_pad, 4), dtype=torch.uint8, device=device)
+        if need_dw13
+        else None
+    )
+
+    if max_tiles == 0:
+        return (
+            dtopk_row,
+            dgu_row_q,
+            dgu_row_sf,
+            act_col_q,
+            act_col_sf,
+            dgu_col_q,
+            dgu_col_sf,
+        )
+
+    dummy = d_tilde
+    grid = (i_pad // 32, 4, max_tiles)
+    _fused_swiglu_bwd_packed_dual_quant_tiled_kernel[grid](
+        gate_up_packed,
+        d_tilde,
+        pool_topk_w,
+        pool_src_meta,
+        m_pad_row_key,
+        tile_pool_start,
+        tile_valid_m,
+        dtopk_row if dtopk_row is not None else dummy,
+        dgu_row_q if dgu_row_q is not None else dummy,
+        dgu_row_sf if dgu_row_sf is not None else dummy,
+        act_col_q if act_col_q is not None else dummy,
+        act_col_sf if act_col_sf is not None else dummy,
+        dgu_col_q if dgu_col_q is not None else dummy,
+        dgu_col_sf if dgu_col_sf is not None else dummy,
+        gate_up_packed.stride(0),
+        float(gate_up_clamp) if gate_up_clamp is not None else 0.0,
+        TOP_K=top_k,
+        I=intermediate,
+        I_PAD=i_pad,
+        GU_PAD=gu_pad,
+        HAS_CLAMP=gate_up_clamp is not None,
+        NEED_DTOPK=need_dtopk,
+        NEED_DX=need_dx,
+        NEED_DW2=need_dw2,
+        NEED_DW13=need_dw13,
+        num_warps=4,
+    )
+    return (
+        dtopk_row,
+        dgu_row_q,
+        dgu_row_sf,
+        act_col_q,
+        act_col_sf,
+        dgu_col_q,
+        dgu_col_sf,
+    )
+
+
+@triton.jit
+def _gather_x_col_quant_bf16_kernel(
+    XU_ptr,
+    MPadRowKey_ptr,
+    XColQ_ptr,
+    XColSF_ptr,
+    D,
+    NUM_SRC_ROWS,
+    stride_xum,
+    D_PAD: tl.constexpr,
+):
+    """Gather BF16 ``X`` after background A2A and emit M-transposed MXFP8 for ``dW13``."""
+    cb = tl.program_id(0)
+    mb = tl.program_id(1)
+    t_id = tl.program_id(2)
+
+    in_tile_m = mb * 32 + tl.arange(0, 32)
+    m_pad_rows = (t_id * 128 + in_tile_m).to(tl.int64)
+    offs_d = cb * 32 + tl.arange(0, 32)
+    d_cols64 = offs_d.to(tl.int64)
+    m_col_offs = (mb * 32 + tl.arange(0, 32)).to(tl.int64)
+    col_rows = t_id.to(tl.int64) * D_PAD + d_cols64
+
+    if cb * 32 < D:
+        row_key = tl.load(MPadRowKey_ptr + m_pad_rows)
+        m_valid = row_key < NUM_SRC_ROWS
+        safe_r = tl.where(m_valid, row_key, 0).to(tl.int64)
+        x_tile = tl.load(
+            XU_ptr + safe_r[:, None] * stride_xum + d_cols64[None, :],
+            mask=m_valid[:, None] & (offs_d[None, :] < D),
+            other=0.0,
+        ).to(tl.float32)
+        xq_c, xsf_c = _quant32_e4m3(tl.trans(x_tile))
+        tl.store(XColQ_ptr + col_rows[:, None] * 128 + m_col_offs[None, :], xq_c)
+        tl.store(XColSF_ptr + col_rows * 4 + mb, xsf_c)
+    else:
+        zero_q = tl.zeros((32, 32), dtype=tl.float8e4nv)
+        id_sf = tl.full((32,), 127, dtype=tl.uint8)
+        tl.store(XColQ_ptr + col_rows[:, None] * 128 + m_col_offs[None, :], zero_q)
+        tl.store(XColSF_ptr + col_rows * 4 + mb, id_sf)
+
+
+def gather_x_col_quant_bf16(
+    x_u: torch.Tensor,
+    m_pad_row_key: torch.Tensor,
+    *,
+    num_src_rows: int,
+    max_tiles: int,
+    hidden: int,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Gather BF16 ``X`` into M128-transposed MXFP8 ``(x_col_q, x_col_sf)`` for ``dW13``."""
+    device = x_u.device
+    d_pad = round_up(hidden, 128)
+    x_col_q = torch.empty((max_tiles * d_pad, 128), dtype=FP8_DTYPE, device=device)
+    x_col_sf = torch.empty((max_tiles * d_pad, 4), dtype=torch.uint8, device=device)
+    if max_tiles == 0:
+        return x_col_q, x_col_sf
+
+    grid = (d_pad // 32, 4, max_tiles)
+    _gather_x_col_quant_bf16_kernel[grid](
+        x_u,
+        m_pad_row_key,
+        x_col_q,
+        x_col_sf,
+        hidden,
+        num_src_rows,
+        stride_xum=x_u.stride(0),
+        D_PAD=d_pad,
+        num_warps=4,
+    )
+    return x_col_q, x_col_sf
+
+
 __all__ = [
     "build_m128_tile_schedule",
     "fused_gather_dual_quant_bf16",
+    "fused_gather_dy_quant_pool_bf16",
     "fused_swiglu_bwd_dual_quant_tiled",
+    "fused_swiglu_bwd_packed_dual_quant_tiled",
+    "gather_x_col_quant_bf16",
     "grouped_mxfp8_dw_gemm_tiled",
     "grouped_mxfp8_nt_gemm_tiled",
     "quantize_2d_mxfp8",

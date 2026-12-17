@@ -638,3 +638,96 @@ def test_sm120_mxfp8_frozen_prequantized_input_and_router_grad() -> None:
         assert topk_w.grad is not None and _cosine_similarity(topk_w.grad, ref_dtw) > 0.995
     finally:
         layer.destroy()
+
+
+@pytest.mark.arch_sm120
+def test_sm120_mxfp8_saved_fc1_vs_recompute_and_eval_coexistence() -> None:
+    """Verify forward-saved FC1 (recompute_activations=False) matches recompute and coexists with no_grad."""
+    _require_sm120_w8a8_green_context()
+    if int(os.environ.get("WORLD_SIZE", "1")) != 1:
+        pytest.skip("single-rank test")
+
+    from flashinfer.moe_ep import (
+        BootstrapConfig,
+        FleetParams,
+        MegaConfig,
+        MoEEpLayer,
+        MoEEpTensors,
+        MoEWeightPack,
+        Sm120_Mxfp8_Mxfp8_Bf16_Cutedsl_MegaMoeConfig,
+    )
+
+    g = torch.Generator(device="cuda").manual_seed(2026)
+    tokens, capacity, hidden, intermediate, experts, topk = 149, 256, 512, 384, 8, 4
+
+    w13_base = (
+        torch.randn(
+            experts, 2 * intermediate, hidden, dtype=torch.bfloat16, device="cuda", generator=g
+        )
+        * 0.1
+    )
+    w2_base = (
+        torch.randn(
+            experts, hidden, intermediate, dtype=torch.bfloat16, device="cuda", generator=g
+        )
+        * 0.1
+    )
+    x_base = torch.randn(tokens, hidden, dtype=torch.bfloat16, device="cuda", generator=g) * 0.6
+    scores = torch.randn(tokens, experts, dtype=torch.float32, device="cuda", generator=g)
+    tw_raw, topk_ids = torch.topk(scores, topk, dim=-1)
+    topk_ids = topk_ids.to(torch.int32)
+    tw_base = torch.softmax(tw_raw, dim=-1)
+    grad_out = torch.randn(tokens, hidden, dtype=torch.bfloat16, device="cuda", generator=g)
+
+    results = {}
+    for recompute in (False, True):
+        x = x_base.clone().detach().requires_grad_(True)
+        tw = tw_base.clone().detach().requires_grad_(True)
+        w13 = nn.Parameter(w13_base.clone())
+        w2 = nn.Parameter(w2_base.clone())
+        layer = MoEEpLayer(
+            bootstrap=BootstrapConfig(world_size=1, rank=0),
+            fleet_params=FleetParams(
+                num_experts=experts,
+                max_tokens_per_rank=capacity,
+                token_hidden_size=hidden,
+            ),
+            weights=MoEWeightPack(w13=w13, w2=w2),
+            backend=MegaConfig(
+                megakernel=Sm120_Mxfp8_Mxfp8_Bf16_Cutedsl_MegaMoeConfig(
+                    intermediate_size=intermediate,
+                    top_k=topk,
+                    gate_up_clamp=5.0,
+                    trainable=True,
+                    recompute_activations=recompute,
+                )
+            ),
+        )
+        try:
+            # Verify no_grad inference and grad-enabled training coexist on the same layer
+            with torch.no_grad():
+                out_eval = layer(
+                    MoEEpTensors(hidden_states=x, topk_ids=topk_ids, topk_weights=tw)
+                ).clone()
+            out_train = layer(
+                MoEEpTensors(hidden_states=x, topk_ids=topk_ids, topk_weights=tw)
+            )
+            torch.testing.assert_close(out_train, out_eval, atol=0.0, rtol=0.0)
+            out_train.backward(grad_out)
+            results[recompute] = (
+                out_train.detach(),
+                x.grad.detach(),
+                tw.grad.detach(),
+                w13.grad.detach(),
+                w2.grad.detach(),
+            )
+        finally:
+            layer.destroy()
+
+    out0, dx0, dtw0, dw13_0, dw2_0 = results[False]
+    out1, dx1, dtw1, dw13_1, dw2_1 = results[True]
+    torch.testing.assert_close(out0, out1, atol=0.0, rtol=0.0)
+    assert _cosine_similarity(dx0, dx1) > 0.999
+    assert _cosine_similarity(dtw0, dtw1) > 0.999
+    assert _cosine_similarity(dw13_0, dw13_1) > 0.999
+    assert _cosine_similarity(dw2_0, dw2_1) > 0.999

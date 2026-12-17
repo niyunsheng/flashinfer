@@ -247,6 +247,7 @@ class Sm120MegaMoEMxfp8SwapABKernel(Sm120SwapABSwigluMxfp8Fc12Kernel):
         dispatch_warp_count: int = 4,
         jit_config: Optional[Sm120JitConfig] = None,
         ready_queue_done_sentinels: int = 256,
+        save_fc1_gate_up: bool = False,
     ) -> None:
         if comm_backend not in ("p2p_direct", "nvshmem_ibgda"):
             raise ValueError(
@@ -353,6 +354,7 @@ class Sm120MegaMoEMxfp8SwapABKernel(Sm120SwapABSwigluMxfp8Fc12Kernel):
             epi_flag_batch=epi_flag_batch,
             green_trace_role=green_trace_role,
             jit_config=jit_config,
+            save_fc1_gate_up=save_fc1_gate_up,
         )
 
         self.split_role = split_role
@@ -1224,6 +1226,23 @@ class Sm120MegaMoEMxfp8SwapABKernel(Sm120SwapABSwigluMxfp8Fc12Kernel):
                     ),
                 ]
             )
+        if self.save_fc1_gate_up:
+            specs.extend(
+                [
+                    _RegionSpec(
+                        "fc1_expert_counts_save",
+                        cutlass.Int32,
+                        (num_experts_per_rank,),
+                        16,
+                    ),
+                    _RegionSpec(
+                        "fc1_gate_up_save",
+                        cutlass.Int32,
+                        (pool_token_capacity * intermediate_downproj,),
+                        128,
+                    ),
+                ]
+            )
         return specs
 
     def _build_shared_region_specs(self) -> List[_RegionSpec]:
@@ -1726,6 +1745,22 @@ class Sm120MegaMoEMxfp8SwapABKernel(Sm120SwapABSwigluMxfp8Fc12Kernel):
         else:
             fc2_output_target = combine_output
 
+        if cutlass.const_expr(self.save_fc1_gate_up):
+            fc1_expert_counts_save = self._view_local(
+                local_workspace, "fc1_expert_counts_save"
+            )
+            fc1_gate_up_save = self._make_typed_view(
+                local_workspace,
+                self._local_offsets["fc1_gate_up_save"],
+                cutlass.Int32,
+                (1,),
+                (1,),
+                128,
+            )
+        else:
+            fc1_expert_counts_save = None
+            fc1_gate_up_save = None
+
         Sm120SwapABSwigluMxfp8Fc12Kernel.__call__(self,
                 activation=l1_token_buffer_mxfp8,
                 fc1_weight=fc1_weight,
@@ -1753,6 +1788,8 @@ class Sm120MegaMoEMxfp8SwapABKernel(Sm120SwapABSwigluMxfp8Fc12Kernel):
                 k2_ready_queue_desc=k2_ready_queue_desc,
                 k2_ready_queue_ready=k2_ready_queue_ready,
                 k2_ready_queue_state=k2_ready_queue_state,
+                fc1_gate_up_save=fc1_gate_up_save,
+                fc1_expert_counts_save=fc1_expert_counts_save,
             )
 
     # =========================================================================

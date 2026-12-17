@@ -314,3 +314,43 @@ def ld_volatile_shared_i32(ptr, *, loc=None, ip=None) -> Int32:
         ip=ip,
     )
     return Int32(res)
+
+
+@dsl_user_op
+def pack_bf16x2_f32(lo_f32: Float32, hi_f32: Float32, *, loc=None, ip=None) -> Int32:
+    """Convert ``(lo_f32, hi_f32)`` into packed ``bf16x2`` (bits [15:0]=lo, [31:16]=hi)."""
+    return Int32(
+        llvm.inline_asm(
+            T.i32(),
+            [hi_f32.ir_value(loc=loc, ip=ip), lo_f32.ir_value(loc=loc, ip=ip)],
+            "cvt.rn.bf16x2.f32 $0, $1, $2;",
+            "=r,f,f",
+            has_side_effects=False,
+            is_align_stack=False,
+            asm_dialect=llvm.AsmDialect.AD_ATT,
+            loc=loc,
+            ip=ip,
+        )
+    )
+
+
+@dsl_user_op
+def st_global_v2_b32_raw(
+    addr: Int64, v0: Int32, v1: Int32, *, loc=None, ip=None
+) -> None:
+    """Coalesced 64-bit ``st.global.v2.b32`` to an 8-byte aligned raw global address."""
+    llvm.inline_asm(
+        None,
+        [
+            addr.ir_value(loc=loc, ip=ip),
+            v0.ir_value(loc=loc, ip=ip),
+            v1.ir_value(loc=loc, ip=ip),
+        ],
+        "st.global.v2.b32 [$0], {$1, $2};",
+        "l,r,r",
+        has_side_effects=True,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )

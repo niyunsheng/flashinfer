@@ -54,6 +54,8 @@ from .sm120_ptx_helpers import (
     clamp_symmetric_f32,
     lds_b32_raw,
     lds_b32_raw_ordered,
+    pack_bf16x2_f32,
+    st_global_v2_b32_raw,
     utility_load_f32x4,
 )
 from .split_timestamp import (
@@ -153,6 +155,7 @@ class Sm120SwapABSwigluMxfp8Fc12Kernel:
         epi_flag_batch: Optional[Tuple[int, int]] = (1, 1),
         green_trace_role: Optional[int] = None,
         jit_config: Optional[Sm120JitConfig] = None,
+        save_fc1_gate_up: bool = False,
     ) -> None:
         if not force_static_sched:
             raise NotImplementedError(
@@ -200,6 +203,7 @@ class Sm120SwapABSwigluMxfp8Fc12Kernel:
         self.num_sched_stages = num_sched_stages
         self.num_ab_stages_override = num_ab_stages_override
         self.green_trace_role = green_trace_role
+        self.save_fc1_gate_up = bool(save_fc1_gate_up)
 
         # Fused fc12 sched-side knobs
         self.group_hint = group_hint
@@ -1043,6 +1047,86 @@ class Sm120SwapABSwigluMxfp8Fc12Kernel:
     ):
         """Subclass kernel-tail hook; no-op in the lean kernel."""
         pass
+
+    @cute.jit
+    def _save_fc1_gate_up_quad(
+        self,
+        fc1_gate_up_save: cute.Tensor,
+        gu_cols: cutlass.Int32,
+        save_col_base: cutlass.Int32,
+        dp_in_cta: cutlass.Int32,
+        lane_idx: cutlass.Int32,
+        lane_g: cutlass.Int32,
+        work_tile_info,
+        tile_token_base: cutlass.Int32,
+        tile_token0: cutlass.Int32,
+        tile_token1: cutlass.Int32,
+        tile_token2: cutlass.Int32,
+        tile_token3: cutlass.Int32,
+        gate0: cutlass.Float32,
+        gate1: cutlass.Float32,
+        gate2: cutlass.Float32,
+        gate3: cutlass.Float32,
+        up0: cutlass.Float32,
+        up1: cutlass.Float32,
+        up2: cutlass.Float32,
+        up3: cutlass.Float32,
+    ) -> None:
+        """Pack pre-clamp ``(gate, up)`` into ``bf16x2`` and store 64-bit sector-coalesced."""
+        gu_save_base = fc1_gate_up_save.iterator.toint()
+        gu_row_stride = cutlass.Int64(gu_cols)
+        u0 = pack_bf16x2_f32(gate0, up0)
+        u1 = pack_bf16x2_f32(gate1, up1)
+        u2 = pack_bf16x2_f32(gate2, up2)
+        u3 = pack_bf16x2_f32(gate3, up3)
+
+        odd_g = (lane_g & cutlass.Int32(1)) != cutlass.Int32(0)
+        col_pair = save_col_base + (dp_in_cta & cutlass.Int32(-2))
+        peer_g_lane = lane_idx ^ cutlass.Int32(4)
+
+        send01 = u1
+        if odd_g:
+            send01 = u0
+        recv01 = cute.arch.shuffle_sync(send01, peer_g_lane)
+        lo01 = u0
+        hi01 = recv01
+        tok01 = tile_token0
+        if odd_g:
+            lo01 = recv01
+            hi01 = u1
+            tok01 = tile_token1
+        if tok01 < work_tile_info.valid_tokens_in_tile and col_pair < gu_cols:
+            pool_r01 = (
+                work_tile_info.cumulative_data_physical_row
+                + tile_token_base
+                + tok01
+            )
+            addr01 = gu_save_base + (
+                cutlass.Int64(pool_r01) * gu_row_stride + cutlass.Int64(col_pair)
+            ) * cutlass.Int64(4)
+            st_global_v2_b32_raw(addr01, lo01, hi01)
+
+        send23 = u3
+        if odd_g:
+            send23 = u2
+        recv23 = cute.arch.shuffle_sync(send23, peer_g_lane)
+        lo23 = u2
+        hi23 = recv23
+        tok23 = tile_token2
+        if odd_g:
+            lo23 = recv23
+            hi23 = u3
+            tok23 = tile_token3
+        if tok23 < work_tile_info.valid_tokens_in_tile and col_pair < gu_cols:
+            pool_r23 = (
+                work_tile_info.cumulative_data_physical_row
+                + tile_token_base
+                + tok23
+            )
+            addr23 = gu_save_base + (
+                cutlass.Int64(pool_r23) * gu_row_stride + cutlass.Int64(col_pair)
+            ) * cutlass.Int64(4)
+            st_global_v2_b32_raw(addr23, lo23, hi23)
 
     @cute.jit
     def _launch_sm120_inline_fc12(
@@ -2541,6 +2625,8 @@ class Sm120SwapABSwigluMxfp8Fc12Kernel:
         k2_ready_queue_desc: Optional[cute.Tensor] = None,
         k2_ready_queue_ready: Optional[cute.Tensor] = None,
         k2_ready_queue_state: Optional[cute.Tensor] = None,
+        fc1_gate_up_save: Optional[cute.Tensor] = None,
+        fc1_expert_counts_save: Optional[cute.Tensor] = None,
     ) -> None:
         """Launch the fused fc1+fc2 swap-AB SwiGLU MXFP8 kernel."""
 
@@ -3010,6 +3096,8 @@ class Sm120SwapABSwigluMxfp8Fc12Kernel:
             k2_ready_queue_desc,
             k2_ready_queue_ready,
             k2_ready_queue_state,
+            fc1_gate_up_save,
+            fc1_expert_counts_save,
         ).launch(
             grid=grid,
             block=[self.threads_per_cta, 1, 1],
@@ -3247,6 +3335,8 @@ class Sm120SwapABSwigluMxfp8Fc12Kernel:
         k2_ready_queue_desc: Optional[cute.Tensor] = None,
         k2_ready_queue_ready: Optional[cute.Tensor] = None,
         k2_ready_queue_state: Optional[cute.Tensor] = None,
+        fc1_gate_up_save: Optional[cute.Tensor] = None,
+        fc1_expert_counts_save: Optional[cute.Tensor] = None,
     ):
         """Device kernel for fused fc1+fc2 swap-AB SwiGLU MXFP8 grouped GEMM.
 
@@ -6112,6 +6202,29 @@ class Sm120SwapABSwigluMxfp8Fc12Kernel:
                             up1 = acc0[3]
                             up2 = acc1[2]
                             up3 = acc1[3]
+                            if cutlass.const_expr(fc1_gate_up_save is not None):
+                                self._save_fc1_gate_up_quad(
+                                    fc1_gate_up_save,
+                                    cutlass.Int32(fc1_output_gemm.shape[1]),
+                                    fc1_col_base,
+                                    dp_in_cta,
+                                    lane_idx,
+                                    lane_g,
+                                    work_tile_info,
+                                    tile_token_base,
+                                    tile_token0,
+                                    tile_token1,
+                                    tile_token2,
+                                    tile_token3,
+                                    gate0,
+                                    gate1,
+                                    gate2,
+                                    gate3,
+                                    up0,
+                                    up1,
+                                    up2,
+                                    up3,
+                                )
                             if cutlass.const_expr(self.gate_up_clamp is not None):
                                 gate0 = clamp_gate_upper_f32(gate0, gate_up_limit)
                                 gate1 = clamp_gate_upper_f32(gate1, gate_up_limit)
@@ -6229,6 +6342,29 @@ class Sm120SwapABSwigluMxfp8Fc12Kernel:
                                 up1 = acc0[3]
                                 up2 = acc1[2]
                                 up3 = acc1[3]
+                                if cutlass.const_expr(fc1_gate_up_save is not None):
+                                    self._save_fc1_gate_up_quad(
+                                        fc1_gate_up_save,
+                                        cutlass.Int32(fc1_output_gemm.shape[1]),
+                                        m_col_base,
+                                        dp_in_cta,
+                                        lane_idx,
+                                        lane_g,
+                                        work_tile_info,
+                                        tile_token_base,
+                                        tile_token0,
+                                        tile_token1,
+                                        tile_token2,
+                                        tile_token3,
+                                        gate0,
+                                        gate1,
+                                        gate2,
+                                        gate3,
+                                        up0,
+                                        up1,
+                                        up2,
+                                        up3,
+                                    )
                                 if cutlass.const_expr(self.gate_up_clamp is not None):
                                     gate0 = clamp_gate_upper_f32(gate0, gate_up_limit)
                                     gate1 = clamp_gate_upper_f32(gate1, gate_up_limit)
@@ -7434,6 +7570,27 @@ class Sm120SwapABSwigluMxfp8Fc12Kernel:
                         lane_idx=lane_idx_for_dispatch,
                         tidx=tidx,
                     )
+                if cutlass.const_expr(
+                    fc1_expert_counts_save is not None
+                    and token_comm_args is not None
+                ):
+                    if (
+                        cta_linear_id == cutlass.Int32(0)
+                        and warp_idx == cutlass.Int32(self.dispatch_warp_id[0])
+                    ):
+                        exp_save_idx = lane_idx_for_dispatch
+                        while exp_save_idx < cutlass.Int32(
+                            fc1_expert_counts_save.shape[0]
+                        ):
+                            fc1_expert_counts_save[exp_save_idx] = cutlass.Int32(
+                                cutlass.Int64(
+                                    token_comm_args.expert_recv_count_sum[
+                                        exp_save_idx
+                                    ]
+                                )
+                                & cutlass.Int64(0xFFFFFFFF)
+                            )
+                            exp_save_idx = exp_save_idx + cutlass.Int32(32)
 
         # ════════════════════════════════════════════════════════════════════
         # Kernel tail hook (MegaMoE-only path; lean base = no-op)

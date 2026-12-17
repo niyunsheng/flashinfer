@@ -435,11 +435,12 @@ class MegaMoESm120W8A8Workspace:
     _xnuma_epoch: Any = None
     _xnuma_options: dict[int, tuple[int, bool]] = field(default_factory=dict)
     _xnuma_rflags: dict[int, bool] = field(default_factory=dict)
+    _xnuma_transports: dict[int, Any] = field(default_factory=dict)
     _capture_streams: Any = None
-    _storages: dict[int, _ExecutionStorage] = field(default_factory=dict)
-    _execution_plans: dict[int, tuple[Any, Any]] = field(default_factory=dict)
-    _compiled_k12: dict[int, tuple[Any, Any]] = field(default_factory=dict)
-    _executions: dict[int, _ExecutionBuffers] = field(default_factory=dict)
+    _storages: dict[Any, _ExecutionStorage] = field(default_factory=dict)
+    _execution_plans: dict[Any, tuple[Any, Any]] = field(default_factory=dict)
+    _compiled_k12: dict[Any, tuple[Any, Any]] = field(default_factory=dict)
+    _executions: dict[Any, _ExecutionBuffers] = field(default_factory=dict)
     _compile_bucket: int = 0
     _frontends: dict[tuple[int, ...], "MegaMoESm120W8A8Frontend"] = field(
         default_factory=dict
@@ -468,6 +469,7 @@ class MegaMoESm120W8A8Workspace:
         self._compiled_k12.clear()
         self._execution_plans.clear()
         self._storages.clear()
+        self._xnuma_transports.clear()
         self._symmetric_buffers.clear()
         self._sym_roots.clear()
         # Suballocations share one arena. Closing the session deregisters it
@@ -517,11 +519,13 @@ class MegaMoESm120W8A8Frontend:
         *,
         compile_bucket: int,
         control_group: Any = None,
+        save_fc1_gate_up: bool = False,
     ) -> None:
         self.workspace = workspace
         self.config = workspace.config
         self.compile_bucket = compile_bucket
         self.control_group = control_group
+        self.save_fc1_gate_up = bool(save_fc1_gate_up)
         self._compiled: _CompiledSplit | None = None
         self._rank_combine_epoch = 0
         if compile_bucket not in (
@@ -688,6 +692,7 @@ class MegaMoESm120W8A8Frontend:
                 k1_active_clusters=actual_k1 * spec.kernel.k1_ctas_per_sm,
                 k2_active_clusters=actual_k2 * spec.kernel.k2_launch_factor,
                 ep_numa_split=p2p_split,
+                save_fc1_gate_up=self.save_fc1_gate_up,
             ),
         )
 
@@ -745,8 +750,12 @@ class MegaMoESm120W8A8Frontend:
             stream=stream,
         )
 
+    def _plan_key(self, bucket: int) -> tuple[int, int]:
+        return (bucket, 1 if self.save_fc1_gate_up else 0)
+
     def _ensure_plan(self, bucket: int) -> tuple[Any, Any]:
-        plan = self.workspace._execution_plans.get(bucket)
+        key = self._plan_key(bucket)
+        plan = self.workspace._execution_plans.get(key)
         if plan is not None:
             return plan
         from moe_sm120_mxfp8_split.api import build_split_kernels
@@ -826,7 +835,7 @@ class MegaMoESm120W8A8Frontend:
                     stride=_push_stride(self.config), peers=peers, peer_mask=mask
                 )
         plan = (spec, bundle)
-        self.workspace._execution_plans[bucket] = plan
+        self.workspace._execution_plans[key] = plan
         return plan
 
     def _create_xnuma(
@@ -886,28 +895,31 @@ class MegaMoESm120W8A8Frontend:
             workspace.topk_weights[:bucket],
         )
         k2_target = bundle.k2 if bundle.k2 is not None else bundle.k1
-        view = SimpleNamespace(
-            rank=cfg.rank,
-            _kernel_k2=k2_target,
-            kernel_config=spec.kernel,
-            my_activation=inputs[0],
-            my_activation_sf=inputs[1],
-            my_topk_idx=inputs[2],
-            my_topk_weights=inputs[3],
-            combine_output=combine_output,
-            rank_combine_ready=rank_combine_ready,
-        )
-        # The session zeroed the control region once at creation; signal and
-        # commit words are cumulative across buckets and must not be cleared.
-        transport = XnumaTransport(
-            view,
-            workspace._comm_session,
-            layout,
-            region=region,
-            epoch=workspace._xnuma_epoch,
-            input_regions=inputs,
-            zero_reserved=False,
-        )
+        transport = workspace._xnuma_transports.get(bucket)
+        if transport is None:
+            view = SimpleNamespace(
+                rank=cfg.rank,
+                _kernel_k2=k2_target,
+                kernel_config=spec.kernel,
+                my_activation=inputs[0],
+                my_activation_sf=inputs[1],
+                my_topk_idx=inputs[2],
+                my_topk_weights=inputs[3],
+                combine_output=combine_output,
+                rank_combine_ready=rank_combine_ready,
+            )
+            # The session zeroed the control region once at creation; signal and
+            # commit words are cumulative across buckets and must not be cleared.
+            transport = XnumaTransport(
+                view,
+                workspace._comm_session,
+                layout,
+                region=region,
+                epoch=workspace._xnuma_epoch,
+                input_regions=inputs,
+                zero_reserved=False,
+            )
+            workspace._xnuma_transports[bucket] = transport
         # Compile-time hooks; set before K1/K2 (or fused K12) are compiled for
         # this bucket (the K1 pull waits for chunk commits when chunked).
         bundle.k1.token_comm.xnuma = transport.k1_config()
@@ -928,13 +940,14 @@ class MegaMoESm120W8A8Frontend:
         return transport
 
     def _ensure_execution(self) -> _ExecutionBuffers:
-        execution = self.workspace._executions.get(self.compile_bucket)
+        key = self._plan_key(self.compile_bucket)
+        execution = self.workspace._executions.get(key)
         if execution is not None:
             return execution
         ensure_not_capturing("W8A8 shared execution-buffer allocation")
 
         spec, bundle = self._ensure_plan(self.compile_bucket)
-        storage = self.workspace._storages.get(self.compile_bucket)
+        storage = self.workspace._storages.get(key)
         if storage is None:
             local_workspace = torch.zeros(
                 (bundle.local_workspace_bytes,),
@@ -993,7 +1006,7 @@ class MegaMoESm120W8A8Frontend:
                 green_trace=green_trace,
                 xnuma=xnuma,
             )
-            self.workspace._storages[self.compile_bucket] = storage
+            self.workspace._storages[key] = storage
             if os.environ.get("FLASHINFER_MEGAMOE_LOG_COMPILE_SPEC") == "1":
                 # Logical buffer bytes include NCCL arena views; CUDA allocator
                 # counters alone do not account for the symmetric arena.
@@ -1031,7 +1044,7 @@ class MegaMoESm120W8A8Frontend:
             green_trace=storage.green_trace,
             xnuma=storage.xnuma,
         )
-        self.workspace._executions[self.compile_bucket] = execution
+        self.workspace._executions[key] = execution
         return execution
 
     def _ensure_compiled(self, inputs: MegaMoESm120W8A8Inputs) -> _CompiledSplit:
@@ -1160,13 +1173,14 @@ class MegaMoESm120W8A8Frontend:
             if is_fused
             else dict(runtime_k2, max_active_clusters=k2_launch_clusters)
         )
-        compiled_pair = self.workspace._compiled_k12.get(self.compile_bucket)
+        compile_key = self._plan_key(self.compile_bucket)
+        compiled_pair = self.workspace._compiled_k12.get(compile_key)
         if compiled_pair is None:
             compiled_pair = (
                 cute.compile(bundle.k1, **compile_k1),
                 None if is_fused else cute.compile(bundle.k2, **compile_k2),
             )
-            self.workspace._compiled_k12[self.compile_bucket] = compiled_pair
+            self.workspace._compiled_k12[compile_key] = compiled_pair
         compiled_k1, compiled_k2 = compiled_pair
         kernels_compiled = time.monotonic()
 
@@ -1863,11 +1877,37 @@ def _frontend_graph_cache_key(
     transformed_weights: TransformedWeights,
     graph_output: torch.Tensor,
     compile_bucket: int,
+    save_fc1_gate_up: bool = False,
 ) -> tuple[int, ...]:
     (fc1_weight, fc1_scale), (fc2_weight, fc2_scale) = transformed_weights
     return tuple(
         tensor.data_ptr() for tensor in (fc1_weight, fc1_scale, fc2_weight, fc2_scale)
-    ) + (graph_output.data_ptr(), compile_bucket)
+    ) + (graph_output.data_ptr(), compile_bucket, 1 if save_fc1_gate_up else 0)
+
+
+def _get_or_create_frontend(
+    workspace: MegaMoESm120W8A8Workspace,
+    transformed_weights: TransformedWeights,
+    graph_output: torch.Tensor,
+    *,
+    save_fc1_gate_up: bool = False,
+) -> MegaMoESm120W8A8Frontend:
+    weight_key = _frontend_graph_cache_key(
+        transformed_weights,
+        graph_output,
+        workspace._compile_bucket,
+        save_fc1_gate_up=save_fc1_gate_up,
+    )
+    frontend = workspace._frontends.get(weight_key)
+    if frontend is None:
+        frontend = MegaMoESm120W8A8Frontend(
+            workspace,
+            compile_bucket=workspace._compile_bucket,
+            control_group=workspace._control_group,
+            save_fc1_gate_up=save_fc1_gate_up,
+        )
+        workspace._frontends[weight_key] = frontend
+    return frontend
 
 
 def run_split_mega_moe(
@@ -1880,17 +1920,12 @@ def run_split_mega_moe(
         raise RuntimeError("W8A8 workspace has been destroyed")
     (fc1_weight, fc1_scale), (fc2_weight, fc2_scale) = transformed_weights
     graph_output = workspace.output if output is None else output
-    weight_key = _frontend_graph_cache_key(
-        transformed_weights, graph_output, workspace._compile_bucket
+    frontend = _get_or_create_frontend(
+        workspace,
+        transformed_weights,
+        graph_output,
+        save_fc1_gate_up=False,
     )
-    frontend = workspace._frontends.get(weight_key)
-    if frontend is None:
-        frontend = MegaMoESm120W8A8Frontend(
-            workspace,
-            compile_bucket=workspace._compile_bucket,
-            control_group=workspace._control_group,
-        )
-        workspace._frontends[weight_key] = frontend
     inputs = MegaMoESm120W8A8Inputs(
         activation=workspace.x[: workspace._compile_bucket],
         activation_scale=workspace.x_scale[: workspace._compile_bucket],
@@ -1905,6 +1940,77 @@ def run_split_mega_moe(
     return frontend.run(inputs)
 
 
+def run_split_mega_moe_with_saved_fc1(
+    workspace: MegaMoESm120W8A8Workspace,
+    transformed_weights: TransformedWeights,
+    *,
+    output: torch.Tensor | None = None,
+) -> tuple[
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    int,
+]:
+    """Run Split-MegaMoE forward while saving pre-clamp FC1 ``(gate, up)`` and pool routing."""
+    if workspace._destroyed:
+        raise RuntimeError("W8A8 workspace has been destroyed")
+    (fc1_weight, fc1_scale), (fc2_weight, fc2_scale) = transformed_weights
+    graph_output = workspace.output if output is None else output
+    frontend = _get_or_create_frontend(
+        workspace,
+        transformed_weights,
+        graph_output,
+        save_fc1_gate_up=True,
+    )
+    inputs = MegaMoESm120W8A8Inputs(
+        activation=workspace.x[: workspace._compile_bucket],
+        activation_scale=workspace.x_scale[: workspace._compile_bucket],
+        topk_ids=workspace.topk_ids[: workspace._compile_bucket],
+        topk_weights=workspace.topk_weights[: workspace._compile_bucket],
+        fc1_weight=fc1_weight,
+        fc1_weight_scale=fc1_scale,
+        fc2_weight=fc2_weight,
+        fc2_weight_scale=fc2_scale,
+        output=graph_output[: workspace._compile_bucket],
+    )
+    out = frontend.run(inputs)
+    assert frontend._compiled is not None
+    execution = frontend._compiled.execution
+    k1 = execution.bundle.k1
+    local_ws = execution.local_workspace
+    local_experts = int(k1.num_experts_per_rank)
+    pool_cap = int(k1.pool_token_capacity)
+    k_inter = int(k1.intermediate_downproj)
+    pad_block = int(k1.token_padding_block)
+
+    counts_off = int(k1._local_offsets["fc1_expert_counts_save"])
+    gu_off = int(k1._local_offsets["fc1_gate_up_save"])
+    tw_off = int(k1._local_offsets["l1_topk_weights_buffer"])
+    meta_off = int(k1._local_offsets["token_src_metadata"])
+
+    expert_counts_view = local_ws[counts_off : counts_off + local_experts * 4].view(
+        torch.int32
+    )
+    gate_up_packed_view = (
+        local_ws[gu_off : gu_off + pool_cap * k_inter * 4]
+        .view(torch.int32)
+        .view(pool_cap, k_inter)
+    )
+    pool_topk_w_view = local_ws[tw_off : tw_off + pool_cap * 4].view(torch.float32)
+    pool_src_meta_view = local_ws[meta_off : meta_off + pool_cap * 8].view(torch.int64)
+
+    return (
+        out,
+        gate_up_packed_view,
+        pool_topk_w_view,
+        pool_src_meta_view,
+        expert_counts_view,
+        pad_block,
+    )
+
+
 __all__ = [
     "COMM_BACKENDS",
     "DECODE_GRAPH_COMPILE_BUCKETS",
@@ -1914,6 +2020,7 @@ __all__ = [
     "allocate_workspace",
     "discover_ep_topology",
     "run_split_mega_moe",
+    "run_split_mega_moe_with_saved_fc1",
     "select_comm_backend",
     "select_graph_compile_bucket",
     "select_xnuma_early_forwarder",

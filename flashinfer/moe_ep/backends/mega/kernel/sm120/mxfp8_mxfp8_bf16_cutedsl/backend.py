@@ -251,6 +251,43 @@ class Sm120Mxfp8CutedslMegaKernelBackend(MegaKernelBackend):
             return output
         return live
 
+    def compute_with_saved_fc1(
+        self,
+        workspace: Any,
+        transformed_weights: "TransformedWeights",
+    ) -> tuple[
+        torch.Tensor,
+        torch.Tensor,
+        torch.Tensor,
+        torch.Tensor,
+        torch.Tensor,
+        int,
+    ]:
+        from flashinfer.moe_ep.shims.sm120.split_mxfp8_cutedsl import (
+            run_split_mega_moe_with_saved_fc1,
+        )
+
+        (
+            full_output,
+            gate_up_packed_view,
+            pool_topk_w_view,
+            pool_src_meta_view,
+            expert_counts_view,
+            pad_block,
+        ) = run_split_mega_moe_with_saved_fc1(
+            workspace,
+            transformed_weights,
+            output=None,
+        )
+        return (
+            full_output[: workspace._staged_tokens],
+            gate_up_packed_view,
+            pool_topk_w_view,
+            pool_src_meta_view,
+            expert_counts_view,
+            pad_block,
+        )
+
     def should_run_autograd(
         self,
         t: "MoEEpTensors",
@@ -333,6 +370,8 @@ class Sm120Mxfp8CutedslMegaKernelBackend(MegaKernelBackend):
             fleet_params.token_hidden_size,
             self._kernel_config.intermediate_size,
             _effective_clamp(self._kernel_config),
+            fleet_params.max_tokens_per_rank,
+            bool(self._kernel_config.recompute_activations),
         )
 
     def _workspace_pool_key(self, fleet_params: FleetParams) -> Any:

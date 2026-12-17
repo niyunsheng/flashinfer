@@ -40,4 +40,4 @@ class Sm120_Mxfp8_Mxfp8_Bf16_Cutedsl_MegaMoeConfig:
     ] = "epi_warps"
     knobs: dict | None = None
     trainable: bool = False
-    recompute_activations: bool = True
+    recompute_activations: bool = False
