@@ -72,9 +72,7 @@ def _reference_moe_fwd_bwd_local(
         out_rows.append(acc)
 
     out_ref = (
-        torch.stack(out_rows, dim=0)
-        if num_tokens > 0
-        else torch.zeros_like(x_ref)
+        torch.stack(out_rows, dim=0) if num_tokens > 0 else torch.zeros_like(x_ref)
     )
     loss = (out_ref * grad_out.detach().float()).sum()
     loss.backward()
@@ -111,12 +109,28 @@ def test_fused_weight_quantizer_matches_reference(intermediate: int) -> None:
     g = torch.Generator(device="cuda").manual_seed(1234)
     experts, hidden = 4, 256
     k_inter = kernel_intermediate_size(intermediate)
-    w13 = torch.randn(
-        experts, 2 * intermediate, hidden, dtype=torch.bfloat16, device="cuda", generator=g
-    ) * 0.5
-    w2 = torch.randn(
-        experts, hidden, intermediate, dtype=torch.bfloat16, device="cuda", generator=g
-    ) * 0.5
+    w13 = (
+        torch.randn(
+            experts,
+            2 * intermediate,
+            hidden,
+            dtype=torch.bfloat16,
+            device="cuda",
+            generator=g,
+        )
+        * 0.5
+    )
+    w2 = (
+        torch.randn(
+            experts,
+            hidden,
+            intermediate,
+            dtype=torch.bfloat16,
+            device="cuda",
+            generator=g,
+        )
+        * 0.5
+    )
 
     (fc1_q, fc1_sf), (fc2_q, fc2_sf) = quantize_bf16_weights(
         w13, w2, hidden=hidden, intermediate=intermediate, kernel_intermediate=k_inter
@@ -176,7 +190,9 @@ def test_sm120_mxfp8_single_rank_fwd_bwd_accuracy(
         torch.randn(tokens, hidden, dtype=torch.bfloat16, device="cuda", generator=g)
         * 0.8
     ).requires_grad_(True)
-    scores = torch.randn(tokens, experts, dtype=torch.float32, device="cuda", generator=g)
+    scores = torch.randn(
+        tokens, experts, dtype=torch.float32, device="cuda", generator=g
+    )
     topk_w_raw, topk_ids = torch.topk(scores, topk, dim=-1)
     topk_ids = topk_ids.to(torch.int32)
     # Inject masked routes (-1) and zero routing weights to test edge cases
@@ -209,9 +225,10 @@ def test_sm120_mxfp8_single_rank_fwd_bwd_accuracy(
         )
         * 0.12
     )
-    grad_out = torch.randn(
-        tokens, hidden, dtype=torch.bfloat16, device="cuda", generator=g
-    ) * 0.5
+    grad_out = (
+        torch.randn(tokens, hidden, dtype=torch.bfloat16, device="cuda", generator=g)
+        * 0.5
+    )
 
     layer = MoEEpLayer(
         bootstrap=BootstrapConfig(world_size=1, rank=0),
@@ -320,7 +337,7 @@ def test_sm120_mxfp8_sparse_empty_experts_and_multilayer_optimizer() -> None:
 
     layers = []
     params = []
-    for idx in range(3):
+    for _ in range(3):
         w13 = nn.Parameter(
             torch.randn(
                 experts,
@@ -372,9 +389,12 @@ def test_sm120_mxfp8_sparse_empty_experts_and_multilayer_optimizer() -> None:
         topk_w_base = torch.full(
             (tokens, topk), 0.5, dtype=torch.float32, device="cuda"
         )
-        x_base = torch.randn(
-            tokens, hidden, dtype=torch.bfloat16, device="cuda", generator=g
-        ) * 0.5
+        x_base = (
+            torch.randn(
+                tokens, hidden, dtype=torch.bfloat16, device="cuda", generator=g
+            )
+            * 0.5
+        )
         target = torch.zeros_like(x_base)
 
         opt = torch.optim.AdamW(params, lr=2e-3)
@@ -551,9 +571,39 @@ def test_sm120_mxfp8_multirank_ep_fwd_bwd_and_step(intermediate: int) -> None:
         assert w13.grad is not None and w2.grad is not None
         assert _cosine_similarity(out, ref_out) > 0.996, f"rank {rank} fwd cos low"
         assert _cosine_similarity(x.grad, ref_dx) > 0.995, f"rank {rank} dx cos low"
-        assert _cosine_similarity(topk_w.grad, ref_dtw) > 0.996, f"rank {rank} dtw cos low"
-        assert _cosine_similarity(w13.grad, ref_dw13) > 0.995, f"rank {rank} dw13 cos low"
+        assert _cosine_similarity(topk_w.grad, ref_dtw) > 0.996, (
+            f"rank {rank} dtw cos low"
+        )
+        assert _cosine_similarity(w13.grad, ref_dw13) > 0.995, (
+            f"rank {rank} dw13 cos low"
+        )
         assert _cosine_similarity(w2.grad, ref_dw2) > 0.9965, f"rank {rank} dw2 cos low"
+
+        # All routes target one owner and one sender is fully masked. This
+        # exercises empty receives/sends and a zero-row saved FC1 allocation.
+        layer.zero_grad(set_to_none=True)
+        x.grad = topk_w.grad = None
+        skewed = torch.full_like(topk_ids, -1)
+        if rank != world_size - 1:
+            skewed[:, 0] = 0
+        skew_out = layer(
+            MoEEpTensors(hidden_states=x, topk_ids=skewed, topk_weights=topk_w)
+        )
+        skew_out.backward(grad_out)
+        torch.cuda.synchronize()
+        dist.barrier()
+        assert w13.grad is not None and w2.grad is not None
+        assert x.grad is not None and topk_w.grad is not None
+        if rank != 0:
+            assert torch.count_nonzero(w13.grad) == 0
+            assert torch.count_nonzero(w2.grad) == 0
+        if rank == world_size - 1:
+            assert torch.count_nonzero(skew_out) == 0
+            assert torch.count_nonzero(x.grad) == 0
+            assert torch.count_nonzero(topk_w.grad) == 0
+        else:
+            assert torch.isfinite(skew_out).all() and torch.count_nonzero(skew_out) > 0
+            assert torch.isfinite(x.grad).all() and torch.count_nonzero(x.grad) > 0
     finally:
         layer.destroy()
 
@@ -582,13 +632,23 @@ def test_sm120_mxfp8_frozen_prequantized_input_and_router_grad() -> None:
 
     w13_bf16 = (
         torch.randn(
-            experts, 2 * intermediate, hidden, dtype=torch.bfloat16, device="cuda", generator=g
+            experts,
+            2 * intermediate,
+            hidden,
+            dtype=torch.bfloat16,
+            device="cuda",
+            generator=g,
         )
         * 0.15
     )
     w2_bf16 = (
         torch.randn(
-            experts, hidden, intermediate, dtype=torch.bfloat16, device="cuda", generator=g
+            experts,
+            hidden,
+            intermediate,
+            dtype=torch.bfloat16,
+            device="cuda",
+            generator=g,
         )
         * 0.15
     )
@@ -599,11 +659,15 @@ def test_sm120_mxfp8_frozen_prequantized_input_and_router_grad() -> None:
         torch.randn(tokens, hidden, dtype=torch.bfloat16, device="cuda", generator=g)
         * 0.5
     ).requires_grad_(True)
-    scores = torch.randn(tokens, experts, dtype=torch.float32, device="cuda", generator=g)
+    scores = torch.randn(
+        tokens, experts, dtype=torch.float32, device="cuda", generator=g
+    )
     tw_raw, topk_ids = torch.topk(scores, topk, dim=-1)
     topk_ids = topk_ids.to(torch.int32)
     topk_w = torch.softmax(tw_raw, dim=-1).detach().requires_grad_(True)
-    grad_out = torch.randn(tokens, hidden, dtype=torch.bfloat16, device="cuda", generator=g)
+    grad_out = torch.randn(
+        tokens, hidden, dtype=torch.bfloat16, device="cuda", generator=g
+    )
 
     layer = MoEEpLayer(
         bootstrap=BootstrapConfig(world_size=1, rank=0),
@@ -622,7 +686,9 @@ def test_sm120_mxfp8_frozen_prequantized_input_and_router_grad() -> None:
     )
     try:
         assert layer._master_weights is None
-        out = layer(MoEEpTensors(hidden_states=x, topk_ids=topk_ids, topk_weights=topk_w))
+        out = layer(
+            MoEEpTensors(hidden_states=x, topk_ids=topk_ids, topk_weights=topk_w)
+        )
         out.backward(grad_out)
         ref_out, ref_dx, ref_dtw, _, _ = _reference_moe_fwd_bwd_local(
             x,
@@ -635,7 +701,9 @@ def test_sm120_mxfp8_frozen_prequantized_input_and_router_grad() -> None:
             gate_up_clamp=None,
         )
         assert x.grad is not None and _cosine_similarity(x.grad, ref_dx) > 0.992
-        assert topk_w.grad is not None and _cosine_similarity(topk_w.grad, ref_dtw) > 0.995
+        assert (
+            topk_w.grad is not None and _cosine_similarity(topk_w.grad, ref_dtw) > 0.995
+        )
     finally:
         layer.destroy()
 
@@ -662,22 +730,39 @@ def test_sm120_mxfp8_saved_fc1_vs_recompute_and_eval_coexistence() -> None:
 
     w13_base = (
         torch.randn(
-            experts, 2 * intermediate, hidden, dtype=torch.bfloat16, device="cuda", generator=g
+            experts,
+            2 * intermediate,
+            hidden,
+            dtype=torch.bfloat16,
+            device="cuda",
+            generator=g,
         )
         * 0.1
     )
     w2_base = (
         torch.randn(
-            experts, hidden, intermediate, dtype=torch.bfloat16, device="cuda", generator=g
+            experts,
+            hidden,
+            intermediate,
+            dtype=torch.bfloat16,
+            device="cuda",
+            generator=g,
         )
         * 0.1
     )
-    x_base = torch.randn(tokens, hidden, dtype=torch.bfloat16, device="cuda", generator=g) * 0.6
-    scores = torch.randn(tokens, experts, dtype=torch.float32, device="cuda", generator=g)
+    x_base = (
+        torch.randn(tokens, hidden, dtype=torch.bfloat16, device="cuda", generator=g)
+        * 0.6
+    )
+    scores = torch.randn(
+        tokens, experts, dtype=torch.float32, device="cuda", generator=g
+    )
     tw_raw, topk_ids = torch.topk(scores, topk, dim=-1)
     topk_ids = topk_ids.to(torch.int32)
     tw_base = torch.softmax(tw_raw, dim=-1)
-    grad_out = torch.randn(tokens, hidden, dtype=torch.bfloat16, device="cuda", generator=g)
+    grad_out = torch.randn(
+        tokens, hidden, dtype=torch.bfloat16, device="cuda", generator=g
+    )
 
     results = {}
     for recompute in (False, True):
@@ -713,6 +798,12 @@ def test_sm120_mxfp8_saved_fc1_vs_recompute_and_eval_coexistence() -> None:
                 MoEEpTensors(hidden_states=x, topk_ids=topk_ids, topk_weights=tw)
             )
             torch.testing.assert_close(out_train, out_eval, atol=0.0, rtol=0.0)
+            # A second live graph must not overwrite the first one's saved FC1.
+            if not recompute:
+                other = layer(
+                    MoEEpTensors(hidden_states=-x, topk_ids=topk_ids, topk_weights=tw)
+                )
+                assert other.grad_fn is not None
             out_train.backward(grad_out)
             results[recompute] = (
                 out_train.detach(),
@@ -721,8 +812,22 @@ def test_sm120_mxfp8_saved_fc1_vs_recompute_and_eval_coexistence() -> None:
                 w13.grad.detach(),
                 w2.grad.detach(),
             )
+            scratch = layer._workspace._backward_scratch
+            assert scratch
+            # Raw writes bypass the version counter. Explicit invalidation must
+            # also refresh transposed weights used to compute the input gradient.
+            w2.data.zero_()
+            layer.mark_weights_dirty()
+            x.grad = None
+            zero = layer(
+                MoEEpTensors(hidden_states=x, topk_ids=topk_ids, topk_weights=tw)
+            )
+            zero.backward(grad_out)
+            assert torch.count_nonzero(zero) == 0
+            assert torch.count_nonzero(x.grad) == 0
         finally:
             layer.destroy()
+        assert not scratch
 
     out0, dx0, dtw0, dw13_0, dw2_0 = results[False]
     out1, dx1, dtw1, dw13_1, dw2_1 = results[True]
@@ -731,3 +836,124 @@ def test_sm120_mxfp8_saved_fc1_vs_recompute_and_eval_coexistence() -> None:
     assert _cosine_similarity(dtw0, dtw1) > 0.999
     assert _cosine_similarity(dw13_0, dw13_1) > 0.999
     assert _cosine_similarity(dw2_0, dw2_1) > 0.999
+
+
+@pytest.mark.arch_sm120
+def test_fc1_replay_tiny_blocks_match_forward_and_keep_tiny_gradients() -> None:
+    """FC1 replay uses forward scales only along the forward reduction axis."""
+    _require_sm120_w8a8_green_context()
+    if int(os.environ.get("WORLD_SIZE", "1")) != 1:
+        pytest.skip("single-rank unit test")
+
+    from flashinfer.moe_ep.shims.sm120.split_mxfp8_cutedsl.training_kernels import (
+        fused_gather_dual_quant_bf16,
+        quantize_3d_rowwise_mxfp8,
+    )
+    from flashinfer.moe_ep.shims.sm120.split_mxfp8_cutedsl.weights import (
+        _quantize_mxfp8_blocks,
+    )
+
+    x = torch.zeros((32, 128), dtype=torch.bfloat16, device="cuda")
+    x[:, 0] = 2.0**-34  # Underflows only when using the forward amax floor.
+    x[:, 32] = 2.0**-21
+    x[:, 64] = 1.0
+    ref_q, ref_sf = _quantize_mxfp8_blocks(x)
+    wq, wsf = quantize_3d_rowwise_mxfp8(x.unsqueeze(0))
+    offsets = torch.tensor([0, 32], device="cuda", dtype=torch.int32)
+    _, xq, xsf, gq, gsf, xc, xcsf, gw, gwsf = fused_gather_dual_quant_bf16(
+        x,
+        x,
+        None,
+        torch.ones(32, dtype=torch.float32, device="cuda"),
+        offsets[:1],
+        offsets[1:],
+        total_m=32,
+        max_tiles=1,
+        hidden=128,
+        need_x_col=True,
+        need_gw_col=True,
+    )
+    for q, sf in ((xq, xsf), (wq[0], wsf[0])):
+        assert torch.equal(q[:32].view(torch.uint8), ref_q.view(torch.uint8))
+        assert torch.equal(sf[:32], ref_sf.view(torch.uint8))
+    for q, sf in ((gq, gsf), (xc, xcsf), (gw, gwsf)):
+        assert q is not None and sf is not None
+        assert q[0, 0].float().item() * 2.0 ** (sf[0, 0].item() - 127) == 2.0**-34
+
+
+@pytest.mark.arch_sm120
+@pytest.mark.parametrize("recompute", (False, True))
+@pytest.mark.parametrize("limit", (4.5, 4.5 + 3 / 128))
+def test_fc1_clamp_gradient_uses_fp32_boundary(recompute: bool, limit: float) -> None:
+    """Adjacent FP32 values round to one BF16 value but have different masks."""
+    _require_sm120_w8a8_green_context()
+    if int(os.environ.get("WORLD_SIZE", "1")) != 1:
+        pytest.skip("single-rank test")
+
+    from flashinfer.moe_ep import (
+        BootstrapConfig,
+        FleetParams,
+        MegaConfig,
+        MoEEpLayer,
+        MoEEpTensors,
+        MoEWeightPack,
+        Sm120_Mxfp8_Mxfp8_Bf16_Cutedsl_MegaMoeConfig,
+    )
+
+    hidden, intermediate, experts = 256, 320, 4
+    x = torch.zeros((1, hidden), device="cuda", dtype=torch.bfloat16)
+    x[0, :2] = 1
+    ids = torch.tensor([[0, 1]], device="cuda", dtype=torch.int32)
+    weights = torch.tensor([[1.0, 0.0]], device="cuda")
+    w13 = x.new_zeros((experts, 2 * intermediate, hidden))
+    w2 = x.new_zeros((experts, hidden, intermediate))
+    # The two terms in every dot are exactly representable in one MXFP8 block.
+    # Test gate's upper bound and both signs of the up bound. The second
+    # threshold rounds upward, so a finite, in-range value may exceed it in BF16.
+    offsets = x.new_tensor([-1 / 256, 0.0, 1 / 256]) + (limit - 4.5)
+    gate, up = w13[0].chunk(2)
+    gate[:3, 0], gate[:3, 1] = 4.5, offsets
+    up[:3, 0] = 1.0
+    gate[3:9, 0] = 1.0
+    up[3:6, 0], up[3:6, 1] = 4.5, offsets
+    up[6:9, 0], up[6:9, 1] = -4.5, -offsets
+    w2[0, 0, :9] = 1.0
+    w13 = nn.Parameter(w13)
+    w2 = nn.Parameter(w2)
+    layer = MoEEpLayer(
+        bootstrap=BootstrapConfig(world_size=1, rank=0),
+        fleet_params=FleetParams(
+            num_experts=experts, max_tokens_per_rank=128, token_hidden_size=hidden
+        ),
+        weights=MoEWeightPack(w13=w13, w2=w2),
+        backend=MegaConfig(
+            megakernel=Sm120_Mxfp8_Mxfp8_Bf16_Cutedsl_MegaMoeConfig(
+                intermediate_size=intermediate,
+                top_k=2,
+                gate_up_clamp=limit,
+                trainable=True,
+                recompute_activations=recompute,
+            )
+        ),
+    )
+    try:
+        out = layer(MoEEpTensors(hidden_states=x, topk_ids=ids, topk_weights=weights))
+        grad = torch.zeros_like(out)
+        grad[0, 0] = 1.0
+        out.backward(grad)
+        _, _, _, ref_dw13, ref_dw2 = _reference_moe_fwd_bwd_local(
+            x,
+            ids,
+            weights,
+            w13,
+            w2,
+            grad,
+            intermediate=intermediate,
+            gate_up_clamp=limit,
+        )
+        # Pure relative error keeps saturation zeros exact and rejects falsely
+        # zeroed gradients at equality. Other entries undergo one MXFP8 cast.
+        torch.testing.assert_close(w13.grad.float(), ref_dw13, atol=0.0, rtol=0.08)
+        torch.testing.assert_close(w2.grad.float(), ref_dw2, atol=0.0, rtol=0.08)
+    finally:
+        layer.destroy()

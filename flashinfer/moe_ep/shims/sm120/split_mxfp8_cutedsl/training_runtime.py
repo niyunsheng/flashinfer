@@ -5,6 +5,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 import itertools
+import weakref
 from typing import Any
 
 import torch
@@ -192,8 +193,9 @@ def _csr_reduce_rows_bf16(
         return dst
 
     sorted_keys, perm = torch.sort(row_keys)
-    counts = torch.bincount(sorted_keys.to(torch.int64), minlength=num_dst_rows).to(
-        torch.int32
+    counts = torch.zeros(num_dst_rows, dtype=torch.int32, device=device)
+    counts.scatter_add_(
+        0, sorted_keys.long(), torch.ones_like(sorted_keys, dtype=torch.int32)
     )
     csr_offs = torch.zeros((num_dst_rows + 1,), dtype=torch.int32, device=device)
     csr_offs[1:] = torch.cumsum(counts, dim=0)
@@ -235,9 +237,11 @@ def _csr_reduce_sentinel_rows_bf16(
         return dst
 
     sorted_keys, perm = torch.sort(m_pad_row_key)
-    counts = torch.bincount(
-        sorted_keys.to(torch.int64), minlength=num_dst_rows + 1
-    )[:num_dst_rows].to(torch.int32)
+    counts = torch.zeros(num_dst_rows + 1, dtype=torch.int32, device=device)
+    counts.scatter_add_(
+        0, sorted_keys.long(), torch.ones_like(sorted_keys, dtype=torch.int32)
+    )
+    counts = counts[:-1]
     csr_offs = torch.zeros((num_dst_rows + 1,), dtype=torch.int32, device=device)
     csr_offs[1:] = torch.cumsum(counts, dim=0)
 
@@ -301,9 +305,16 @@ class _BackwardSharedScratch:
     w13_row_q: torch.Tensor | None = None
     w13_row_sf: torch.Tensor | None = None
     cached_key: tuple[int, int, int, int, int, int] | None = None
+    cached_w13: weakref.ReferenceType | None = None
+    cached_w2: weakref.ReferenceType | None = None
 
 
-_BWD_SCRATCH_POOL: dict[tuple[int, int, int, int], _BackwardSharedScratch] = {}
+# Share within a compute stream, but let the last workspace release its
+# transposed weights. A process-wide strong reference retains GiBs per shape.
+_ScratchOwner = dict[tuple[int, ...], _BackwardSharedScratch]
+_BWD_SCRATCH_POOL: weakref.WeakValueDictionary[
+    tuple[int, ...], _BackwardSharedScratch
+] = weakref.WeakValueDictionary()
 
 
 def _get_backward_shared_scratch(
@@ -313,9 +324,17 @@ def _get_backward_shared_scratch(
     intermediate: int,
     *,
     need_fc1_recompute: bool = False,
+    owner: _ScratchOwner | None = None,
 ) -> _BackwardSharedScratch:
     dev_idx = device.index if device.index is not None else torch.cuda.current_device()
-    key = (dev_idx, local_experts, hidden, intermediate)
+    # Scratch writes and consumers must be ordered on the same compute stream.
+    key = (
+        dev_idx,
+        local_experts,
+        hidden,
+        intermediate,
+        torch.cuda.current_stream(device).cuda_stream,
+    )
     entry = _BWD_SCRATCH_POOL.get(key)
     d_pad128 = round_up(hidden, 128)
     i_pad128 = round_up(intermediate, 128)
@@ -356,6 +375,8 @@ def _get_backward_shared_scratch(
             )
         entry.cached_key = None
 
+    if owner is not None:
+        owner[key] = entry
     return entry
 
 
@@ -375,7 +396,14 @@ def _prepare_backward_weights(
         int(need_dx),
         int(need_fc1_recompute),
     )
-    if scratch.cached_key == sig:
+    # An allocator can reuse both addresses with identical version counters.
+    if (
+        scratch.cached_key == sig
+        and scratch.cached_w13 is not None
+        and scratch.cached_w13() is w13
+        and scratch.cached_w2 is not None
+        and scratch.cached_w2() is w2
+    ):
         return
 
     if need_fc1_recompute:
@@ -390,6 +418,8 @@ def _prepare_backward_weights(
         transpose_and_quantize_3d_mxfp8(
             w13, out_qt=scratch.w13_col_q, out_sft=scratch.w13_col_sf
         )
+    scratch.cached_w13 = weakref.ref(w13)
+    scratch.cached_w2 = weakref.ref(w2)
     scratch.cached_key = sig
 
 
@@ -429,7 +459,9 @@ def _build_pool_tile_schedule_tensors(
         + tile_pool_start_list
         + tile_valid_m_list
     )
-    buf = torch.tensor(flat_host, dtype=torch.int32, device=device)
+    buf = torch.tensor(flat_host, dtype=torch.int32, device="cpu").to(
+        device, non_blocking=True
+    )
     o0 = local_experts + 1
     o1 = o0 + 1
     o2 = o1 + max_tiles
@@ -454,10 +486,98 @@ def _build_pool_tile_schedule_tensors(
 # ---------------------------------------------------------------------------
 
 
+def _plan_training_routes(
+    topk_ids: torch.Tensor,
+    local_experts: int,
+    world_size: int,
+    ep_group: Any,
+    needs_grad: tuple[bool, ...],
+    recompute: bool,
+) -> tuple[list[int], list[int], list[int], torch.Tensor]:
+    """Exchange tiny routing histograms before K1 so it can write directly to owned storage.
+
+    The same exchange determines both deduplicated A2A split vectors. In particular
+    we do not need a second counts collective or a dynamic nonzero in backward.
+    """
+    device = topk_ids.device
+    empty = torch.empty(0, device=device, dtype=torch.int32)
+    flags = sum(int(flag) << i for i, flag in enumerate(needs_grad[:4])) | (
+        int(recompute) << 4
+    )
+    total_experts = local_experts * world_size
+    ids = topk_ids.long()
+    # K1 indexes expert counters directly and reserves at most one copy of
+    # each token per expert. Validate before any rank enters its peer barriers.
+    ordered = ids.sort(dim=1).values
+    duplicate = (ordered[:, 1:] == ordered[:, :-1]) & (ordered[:, 1:] >= 0)
+    bad = (ids >= total_experts).any() | (ids < -1).any() | duplicate.any()
+    invalid_route_bit = 1 << 5
+    status = bad.to(torch.int32) * invalid_route_bit + flags
+    if recompute:
+        # Keep the control message shape identical across modes so mixed
+        # configurations also fail collectively, without planning unused routes.
+        histogram = torch.zeros(total_experts, dtype=torch.int32, device=device)
+        sends = torch.zeros(world_size, dtype=torch.int32, device=device)
+    else:
+        valid = (ids >= 0) & (ids < total_experts)
+        idx = torch.where(valid, ids, total_experts).flatten()
+        histogram = torch.zeros(total_experts + 1, dtype=torch.int32, device=device)
+        histogram.scatter_add_(0, idx, torch.ones_like(idx, dtype=torch.int32))
+        histogram = histogram[:-1]
+        if world_size > 1:
+            dst = idx.view_as(ids) // local_experts
+            peers = torch.arange(world_size, device=device)[:, None, None]
+            hit = (peers == dst[None, :, :]).any(dim=2)
+            sends = hit.sum(dim=1, dtype=torch.int32)
+    invalid_msg = "topk_ids must contain distinct valid expert IDs per token or -1"
+    if world_size == 1:
+        counts = torch.cat((histogram, status.view(1))).tolist()
+        if counts[-1] & invalid_route_bit:
+            raise ValueError(invalid_msg)
+        return counts[:-1], [], [], empty
+
+    exchange = torch.cat(
+        (
+            histogram.view(world_size, local_experts),
+            sends[:, None],
+            status.expand(world_size, 1),
+        ),
+        dim=1,
+    )
+    incoming = torch.empty_like(exchange)
+    dist.all_to_all_single(incoming, exchange, group=ep_group)
+    # One small host transfer supplies the exact allocation and all split sizes.
+    host = torch.cat((incoming, sends[:, None]), dim=1).tolist()
+    if any(row[-2] & invalid_route_bit for row in host):
+        raise ValueError(invalid_msg)
+    if any(row[-2] != flags for row in host):
+        raise ValueError(
+            "SM120 MXFP8 training requires identical gradient requests across EP ranks "
+            "and a uniform recompute_activations setting"
+        )
+    if recompute:
+        return [], [], [], empty
+    counts = [sum(col) for col in zip(*host, strict=True)][:local_experts]
+    send_splits = [row[-1] for row in host]
+    recv_splits = [row[-3] for row in host]
+    size = sum(send_splits)
+    if not size:
+        return counts, send_splits, recv_splits, empty
+    pairs = (
+        torch.nonzero_static(hit, size=size)
+        if hasattr(torch, "nonzero_static")
+        else torch.nonzero(hit)
+    )
+    return counts, send_splits, recv_splits, pairs[:, 1].to(torch.int32).contiguous()
+
+
 def run_sm120_mxfp8_backward_saved_fc1(
     grad_output: torch.Tensor,
     x_saved: torch.Tensor,
-    topk_ids: torch.Tensor,
+    topk_shape: tuple[int, int],
+    u_send_tok_idx: torch.Tensor,
+    u_send_splits: list[int],
+    u_recv_splits: list[int],
     topk_weights_dtype: torch.dtype,
     w13: torch.Tensor,
     w2: torch.Tensor,
@@ -478,6 +598,7 @@ def run_sm120_mxfp8_backward_saved_fc1(
     need_dtopk: bool,
     need_dw13: bool,
     need_dw2: bool,
+    scratch_owner: _ScratchOwner | None = None,
 ) -> tuple[
     torch.Tensor | None,
     torch.Tensor | None,
@@ -488,9 +609,8 @@ def run_sm120_mxfp8_backward_saved_fc1(
         return None, None, None, None
 
     device = grad_output.device
-    num_tokens, top_k = topk_ids.shape
+    num_tokens, top_k = topk_shape
     local_experts = w13.shape[0]
-    total_experts = world_size * local_experts
 
     g_bf16 = (
         grad_output
@@ -506,7 +626,12 @@ def run_sm120_mxfp8_backward_saved_fc1(
         )
 
     scratch = _get_backward_shared_scratch(
-        device, local_experts, hidden, intermediate, need_fc1_recompute=False
+        device,
+        local_experts,
+        hidden,
+        intermediate,
+        owner=scratch_owner,
+        need_fc1_recompute=False,
     )
 
     # ------------------------------------------------------------------
@@ -532,7 +657,9 @@ def run_sm120_mxfp8_backward_saved_fc1(
                 else None
             )
             dtopk = (
-                torch.zeros((num_tokens, top_k), dtype=topk_weights_dtype, device=device)
+                torch.zeros(
+                    (num_tokens, top_k), dtype=topk_weights_dtype, device=device
+                )
                 if need_dtopk
                 else None
             )
@@ -599,7 +726,7 @@ def run_sm120_mxfp8_backward_saved_fc1(
         del d_tilde
 
         # 4. GEMM 2: FC1 dX = DGU_row @ W13 + deterministic CSR sum
-        dx: torch.Tensor | None = None
+        dx = None
         if need_dx:
             assert dgu_row_q is not None and dgu_row_sf is not None
             dx_pad = grouped_mxfp8_nt_gemm_tiled(
@@ -619,7 +746,7 @@ def run_sm120_mxfp8_backward_saved_fc1(
             dx = dx_bf16 if hidden_dtype == torch.bfloat16 else dx_bf16.to(hidden_dtype)
 
         # 5. GEMM 3 (dW2) & GEMM 4 (dW13)
-        dw2: torch.Tensor | None = None
+        dw2 = None
         if need_dw2:
             assert (
                 gw_col_q is not None
@@ -640,12 +767,10 @@ def run_sm120_mxfp8_backward_saved_fc1(
             del gw_col_q, gw_col_sf, act_col_q, act_col_sf
             dw2 = dw2_bf16 if w2.dtype == torch.bfloat16 else dw2_bf16.to(w2.dtype)
 
-        dw13: torch.Tensor | None = None
+        dw13 = None
         if need_dw13:
             assert (
-                x_bf16 is not None
-                and dgu_col_q is not None
-                and dgu_col_sf is not None
+                x_bf16 is not None and dgu_col_q is not None and dgu_col_sf is not None
             )
             x_col_q, x_col_sf = gather_x_col_quant_bf16(
                 x_bf16,
@@ -667,7 +792,7 @@ def run_sm120_mxfp8_backward_saved_fc1(
             del dgu_col_q, dgu_col_sf, x_col_q, x_col_sf
             dw13 = dw13_bf16 if w13.dtype == torch.bfloat16 else dw13_bf16.to(w13.dtype)
 
-        dtopk: torch.Tensor | None = None
+        dtopk = None
         if need_dtopk:
             assert dtopk_f32 is not None
             dtopk = (
@@ -684,30 +809,6 @@ def run_sm120_mxfp8_backward_saved_fc1(
     #   Phase 2: Background BF16 X A2A || gather_dy + FC2 dAct + SwiGLU + FC1 dX + CSR
     #   Phase 3: Background Combine dX A2A || dW2 + gather_x_col + dW13
     # ------------------------------------------------------------------
-    valid = (topk_ids >= 0) & (topk_ids < total_experts)
-    if num_tokens > 0:
-        dst_rank = torch.where(
-            valid,
-            torch.div(topk_ids, local_experts, rounding_mode="floor"),
-            -1,
-        ).to(torch.int32)
-        peer_ids = torch.arange(world_size, device=device, dtype=torch.int32).view(
-            world_size, 1, 1
-        )
-        hit_pt = (dst_rank.unsqueeze(0) == peer_ids).any(dim=2)  # [W, T]
-        u_send_counts_gpu = hit_pt.sum(dim=1, dtype=torch.int64)
-        pt_pairs = torch.nonzero(hit_pt, as_tuple=False)
-        u_send_tok_idx = pt_pairs[:, 1].to(torch.int32).contiguous()
-    else:
-        u_send_counts_gpu = torch.zeros((world_size,), dtype=torch.int64, device=device)
-        u_send_tok_idx = torch.empty((0,), dtype=torch.int32, device=device)
-
-    u_recv_counts_gpu = torch.empty_like(u_send_counts_gpu)
-    dist.all_to_all_single(u_recv_counts_gpu, u_send_counts_gpu, group=ep_group)
-
-    counts_cpu = torch.cat([u_send_counts_gpu, u_recv_counts_gpu], dim=0).cpu().tolist()
-    u_send_splits = [int(v) for v in counts_cpu[:world_size]]
-    u_recv_splits = [int(v) for v in counts_cpu[world_size:]]
     u_send = sum(u_send_splits)
     u_recv = sum(u_recv_splits)
 
@@ -754,8 +855,8 @@ def run_sm120_mxfp8_backward_saved_fc1(
     ) = _build_pool_tile_schedule_tensors(expert_counts_list, pad_block, device)
 
     u_recv_peer_offs = torch.tensor(
-        [0, *itertools.accumulate(u_recv_splits)], dtype=torch.int32, device=device
-    )
+        [0, *itertools.accumulate(u_recv_splits)], dtype=torch.int32, device="cpu"
+    ).to(device, non_blocking=True)
     send_x_u: torch.Tensor | None = None
     recv_x_u: torch.Tensor | None = None
     if need_dw13:
@@ -785,13 +886,13 @@ def run_sm120_mxfp8_backward_saved_fc1(
             x_recv_done_event = comm_stream.record_event()
         del send_x_u
 
-    m_pad_row_key: torch.Tensor | None = None
-    gw_col_q: torch.Tensor | None = None
-    gw_col_sf: torch.Tensor | None = None
-    act_col_q: torch.Tensor | None = None
-    act_col_sf: torch.Tensor | None = None
-    dgu_col_q: torch.Tensor | None = None
-    dgu_col_sf: torch.Tensor | None = None
+    m_pad_row_key = None
+    gw_col_q = None
+    gw_col_sf = None
+    act_col_q = None
+    act_col_sf = None
+    dgu_col_q = None
+    dgu_col_sf = None
     dx_u_partial: torch.Tensor | None = None
     dtopk_u: torch.Tensor | None = None
 
@@ -934,8 +1035,39 @@ def run_sm120_mxfp8_backward_saved_fc1(
                 )
         del dx_u_partial, dtopk_u
 
-    # GEMM 3: dW2 runs immediately without even waiting on X A2A!
-    dw2: torch.Tensor | None = None
+    # Finish both source-side reductions on the communication stream.
+    # They depend only on the return exchange, not the weight GEMMs.
+    with torch.cuda.stream(comm_stream):
+        dx_out: torch.Tensor | None = None
+        if need_dx:
+            assert recv_dx_u_back is not None
+            dx_bf16 = _csr_reduce_rows_bf16(
+                recv_dx_u_back, u_send_tok_idx, num_tokens, hidden
+            )
+            dx_out = (
+                dx_bf16 if hidden_dtype == torch.bfloat16 else dx_bf16.to(hidden_dtype)
+            )
+            dx_out.record_stream(compute_stream)
+
+        dtopk_out: torch.Tensor | None = None
+        if need_dtopk:
+            assert recv_dtopk_u_back is not None
+            dtopk_f32 = torch.zeros(
+                (num_tokens, top_k), dtype=torch.float32, device=device
+            )
+            if u_send > 0:
+                dtopk_f32.index_add_(
+                    0, u_send_tok_idx.to(torch.int64), recv_dtopk_u_back
+                )
+            dtopk_out = (
+                dtopk_f32
+                if topk_weights_dtype == torch.float32
+                else dtopk_f32.to(topk_weights_dtype)
+            )
+            dtopk_out.record_stream(compute_stream)
+
+    # GEMM 3 can start before X arrives.
+    dw2 = None
     if need_dw2:
         if max_tiles == 0:
             dw2 = torch.zeros_like(w2)
@@ -960,7 +1092,7 @@ def run_sm120_mxfp8_backward_saved_fc1(
             dw2 = dw2_bf16 if w2.dtype == torch.bfloat16 else dw2_bf16.to(w2.dtype)
 
     # GEMM 4: Join X A2A event (already completed during Phase 2!), col-quant X, and run dW13!
-    dw13: torch.Tensor | None = None
+    dw13 = None
     if need_dw13:
         assert x_recv_done_event is not None and recv_x_u is not None
         compute_stream.wait_event(x_recv_done_event)
@@ -996,28 +1128,6 @@ def run_sm120_mxfp8_backward_saved_fc1(
 
     if need_dx or need_dtopk:
         compute_stream.wait_stream(comm_stream)
-
-    dx_out: torch.Tensor | None = None
-    if need_dx:
-        assert recv_dx_u_back is not None
-        dx_bf16 = _csr_reduce_rows_bf16(
-            recv_dx_u_back, u_send_tok_idx, num_tokens, hidden
-        )
-        dx_out = dx_bf16 if hidden_dtype == torch.bfloat16 else dx_bf16.to(hidden_dtype)
-
-    dtopk_out: torch.Tensor | None = None
-    if need_dtopk:
-        assert recv_dtopk_u_back is not None
-        dtopk_f32 = torch.zeros(
-            (num_tokens, top_k), dtype=torch.float32, device=device
-        )
-        if u_send > 0:
-            dtopk_f32.index_add_(0, u_send_tok_idx.to(torch.int64), recv_dtopk_u_back)
-        dtopk_out = (
-            dtopk_f32
-            if topk_weights_dtype == torch.float32
-            else dtopk_f32.to(topk_weights_dtype)
-        )
 
     return dx_out, dtopk_out, dw13, dw2
 
@@ -1115,6 +1225,8 @@ def _run_expert_local_compute_pre_dw(
         tile_exp,
         num_active_tiles,
         max_tiles=max_tiles,
+        gate_up_intermediate=intermediate,
+        gate_up_clamp=gate_up_clamp,
     )
     del x_row_q, x_row_sf
 
@@ -1212,7 +1324,9 @@ def _run_expert_local_dw(
     if max_tiles == 0:
         dw13_z = (
             torch.zeros(
-                (local_experts, 2 * intermediate, hidden), dtype=w13_dtype, device=device
+                (local_experts, 2 * intermediate, hidden),
+                dtype=w13_dtype,
+                device=device,
             )
             if need_dw13
             else None
@@ -1289,6 +1403,7 @@ def run_sm120_mxfp8_backward(
     need_dtopk: bool,
     need_dw13: bool,
     need_dw2: bool,
+    scratch_owner: _ScratchOwner | None = None,
 ) -> tuple[
     torch.Tensor | None,
     torch.Tensor | None,
@@ -1315,7 +1430,12 @@ def run_sm120_mxfp8_backward(
     )
 
     scratch = _get_backward_shared_scratch(
-        device, local_experts, hidden, intermediate, need_fc1_recompute=True
+        device,
+        local_experts,
+        hidden,
+        intermediate,
+        owner=scratch_owner,
+        need_fc1_recompute=True,
     )
 
     if world_size == 1:
@@ -1385,7 +1505,7 @@ def run_sm120_mxfp8_backward(
             need_dw13=need_dw13,
         )
 
-        dx: torch.Tensor | None = None
+        dx = None
         if need_dx:
             assert dx_pad is not None
             dx_bf16 = _csr_reduce_rows_bf16(
@@ -1415,7 +1535,7 @@ def run_sm120_mxfp8_backward(
             need_dw2=need_dw2,
         )
 
-        dtopk: torch.Tensor | None = None
+        dtopk = None
         if need_dtopk:
             dtopk_flat = torch.zeros(
                 (num_tokens * top_k,), dtype=torch.float32, device=device
@@ -1445,10 +1565,9 @@ def run_sm120_mxfp8_backward(
 
         p_u_offsets = torch.zeros((world_size,), dtype=torch.int32, device=device)
         p_u_offsets[1:] = torch.cumsum(u_send_counts_gpu[:-1], dim=0)
-        u_local_in_p = (
-            torch.arange(u_send_total_local, device=device, dtype=torch.int32)
-            - p_u_offsets.index_select(0, pt_pairs[:, 0])
-        )
+        u_local_in_p = torch.arange(
+            u_send_total_local, device=device, dtype=torch.int32
+        ) - p_u_offsets.index_select(0, pt_pairs[:, 0])
         pt_to_ulocal = torch.full(
             (world_size, num_tokens), -1, dtype=torch.int32, device=device
         )
@@ -1462,7 +1581,9 @@ def run_sm120_mxfp8_backward(
         send_p = route_p_raw.index_select(0, p_order)
         send_t = torch.div(send_flat_slot, top_k, rounding_mode="floor")
         send_e = local_exp.reshape(-1).index_select(0, send_flat_slot)
-        send_w = topk_weights.reshape(-1).to(torch.float32).index_select(0, send_flat_slot)
+        send_w = (
+            topk_weights.reshape(-1).to(torch.float32).index_select(0, send_flat_slot)
+        )
         send_ulocal = pt_to_ulocal[send_p.to(torch.int64), send_t]
         m_send_counts_gpu = torch.bincount(
             send_p.to(torch.int64), minlength=world_size
@@ -1493,9 +1614,7 @@ def run_sm120_mxfp8_backward(
     u_recv = sum(u_recv_splits)
     m_recv = sum(m_recv_splits)
 
-    send_u_bf16 = torch.empty(
-        (u_send, 2 * hidden), dtype=torch.bfloat16, device=device
-    )
+    send_u_bf16 = torch.empty((u_send, 2 * hidden), dtype=torch.bfloat16, device=device)
     if u_send > 0:
         block_col = 256
         _gather_pack_bf16_pair_kernel[(u_send, triton.cdiv(hidden, block_col))](
@@ -1517,9 +1636,7 @@ def run_sm120_mxfp8_backward(
         if m_send > 0
         else torch.empty((0, 3), dtype=torch.int32, device=device)
     )
-    recv_u_bf16 = torch.empty(
-        (u_recv, 2 * hidden), dtype=torch.bfloat16, device=device
-    )
+    recv_u_bf16 = torch.empty((u_recv, 2 * hidden), dtype=torch.bfloat16, device=device)
     recv_route_desc = torch.empty((m_recv, 3), dtype=torch.int32, device=device)
 
     compute_stream = torch.cuda.current_stream(device)
@@ -1704,9 +1821,7 @@ def run_sm120_mxfp8_backward(
         dx_bf16 = _csr_reduce_rows_bf16(
             recv_dx_u_back, u_send_tok_idx, num_tokens, hidden
         )
-        dx_out = (
-            dx_bf16 if hidden_dtype == torch.bfloat16 else dx_bf16.to(hidden_dtype)
-        )
+        dx_out = dx_bf16 if hidden_dtype == torch.bfloat16 else dx_bf16.to(hidden_dtype)
 
     dtopk_out: torch.Tensor | None = None
     if need_dtopk:
@@ -1758,6 +1873,7 @@ class Sm120Mxfp8MegaMoEAutogradFn(torch.autograd.Function):
         kernel.stage_inputs(tensors_obj, backend_workspace, quantize_input=True)
 
         ctx.recompute_activations = bool(recompute_activations)
+        ctx.scratch_owner = backend_workspace._backward_scratch
         ctx.world_size = world_size
         ctx.ep_group = ep_group
         ctx.hidden_size = hidden_size
@@ -1767,26 +1883,33 @@ class Sm120Mxfp8MegaMoEAutogradFn(torch.autograd.Function):
         ctx.topk_weights_dtype = topk_weights.dtype
         ctx.max_tokens_per_rank = capacity
 
+        expert_counts_list, send_splits, recv_splits, send_idx = _plan_training_routes(
+            topk_ids,
+            w13.shape[0],
+            world_size,
+            ep_group,
+            ctx.needs_input_grad,
+            recompute_activations,
+        )
         if not recompute_activations:
             (
                 out_view,
                 gu_view,
                 tw_view,
                 meta_view,
-                counts_view,
+                _counts_view,
                 pad_block,
             ) = kernel.compute_with_saved_fc1(
                 backend_workspace,
                 transformed_weights,
+                expert_counts_list,
             )
             out = out_view[:num_tokens].clone()
-
-            expert_counts_list = [int(c) for c in counts_view.tolist()]
-            total_pool_rows = sum(
-                ((c + pad_block - 1) // pad_block) * pad_block
-                for c in expert_counts_list
-            )
-            gu_saved = gu_view[:total_pool_rows].clone()
+            gu_saved = gu_view
+            total_pool_rows = gu_saved.shape[0]
+            ctx.topk_shape = tuple(topk_ids.shape)
+            ctx.u_send_splits = send_splits
+            ctx.u_recv_splits = recv_splits
             tw_saved = tw_view[:total_pool_rows].clone()
             meta_saved = meta_view[:total_pool_rows].clone()
 
@@ -1797,13 +1920,15 @@ class Sm120Mxfp8MegaMoEAutogradFn(torch.autograd.Function):
                     else hidden_states.contiguous()
                 )
             else:
-                x_to_save = torch.empty((0,), dtype=hidden_states.dtype, device=hidden_states.device)
+                x_to_save = torch.empty(
+                    (0,), dtype=hidden_states.dtype, device=hidden_states.device
+                )
 
             ctx.expert_counts_list = expert_counts_list
             ctx.pad_block = int(pad_block)
             ctx.save_for_backward(
                 x_to_save,
-                topk_ids.to(torch.int32).contiguous(),
+                send_idx,
                 w13,
                 w2,
                 gu_saved,
@@ -1842,7 +1967,7 @@ class Sm120Mxfp8MegaMoEAutogradFn(torch.autograd.Function):
         if not ctx.recompute_activations:
             (
                 x_saved,
-                topk_ids,
+                send_idx,
                 w13,
                 w2,
                 gu_saved,
@@ -1852,7 +1977,10 @@ class Sm120Mxfp8MegaMoEAutogradFn(torch.autograd.Function):
             dx, dtopk, dw13, dw2 = run_sm120_mxfp8_backward_saved_fc1(
                 grad_output,
                 x_saved,
-                topk_ids,
+                ctx.topk_shape,
+                send_idx,
+                ctx.u_send_splits,
+                ctx.u_recv_splits,
                 ctx.topk_weights_dtype,
                 w13,
                 w2,
@@ -1861,6 +1989,7 @@ class Sm120Mxfp8MegaMoEAutogradFn(torch.autograd.Function):
                 meta_saved,
                 ctx.expert_counts_list,
                 ctx.pad_block,
+                scratch_owner=ctx.scratch_owner,
                 world_size=ctx.world_size,
                 ep_group=ctx.ep_group,
                 hidden=ctx.hidden_size,
@@ -1882,6 +2011,7 @@ class Sm120Mxfp8MegaMoEAutogradFn(torch.autograd.Function):
                 topk_weights,
                 w13,
                 w2,
+                scratch_owner=ctx.scratch_owner,
                 world_size=ctx.world_size,
                 ep_group=ctx.ep_group,
                 hidden=ctx.hidden_size,

@@ -244,6 +244,10 @@ class Sm120SwapABSwigluMxfp8Fc12Kernel:
         self.token_back_by_dispatch = token_back_by_dispatch
         self.apply_topk_in_fc1 = apply_topk_in_fc1
         self.gate_up_clamp = gate_up_clamp
+        if self.save_fc1_gate_up and gate_up_clamp is not None:
+            from .api import _clamp_boundary_grads
+
+            self.clamp_boundary_grads = _clamp_boundary_grads()
         self.epi_flag_batch = epi_flag_batch
 
         self._validate_mma_tiler_and_cluster_shape()
@@ -1049,6 +1053,32 @@ class Sm120SwapABSwigluMxfp8Fc12Kernel:
         pass
 
     @cute.jit
+    def _pack_fc1_snapshot(
+        self, gate: cutlass.Float32, up: cutlass.Float32
+    ) -> cutlass.Int32:
+        # BF16 rounding can cross the FP32 clamp threshold. Saturated values
+        # are fully determined by the limit and sign, so use +/-inf in the
+        # private snapshot to encode the exact mask without extra storage.
+        if cutlass.const_expr(self.gate_up_clamp is not None):
+            limit = cutlass.Float32(self.gate_up_clamp)
+            gate_hi = gate > limit
+            up_hi = up > limit
+            up_lo = up < -limit
+            if cutlass.const_expr(not self.clamp_boundary_grads[0]):
+                gate_hi = gate >= limit
+            if cutlass.const_expr(not self.clamp_boundary_grads[1]):
+                up_hi = up >= limit
+            if cutlass.const_expr(not self.clamp_boundary_grads[2]):
+                up_lo = up <= -limit
+            if gate_hi:
+                gate = cutlass.Float32(float("inf"))
+            if up_hi:
+                up = cutlass.Float32(float("inf"))
+            if up_lo:
+                up = cutlass.Float32(float("-inf"))
+        return pack_bf16x2_f32(gate, up)
+
+    @cute.jit
     def _save_fc1_gate_up_quad(
         self,
         fc1_gate_up_save: cute.Tensor,
@@ -1072,13 +1102,14 @@ class Sm120SwapABSwigluMxfp8Fc12Kernel:
         up2: cutlass.Float32,
         up3: cutlass.Float32,
     ) -> None:
-        """Pack pre-clamp ``(gate, up)`` into ``bf16x2`` and store 64-bit sector-coalesced."""
-        gu_save_base = fc1_gate_up_save.iterator.toint()
+        """Store packed gate/up snapshots using coalesced 64-bit writes."""
+        gu_save_base = fc1_gate_up_save[0]
+        gu_capacity = fc1_gate_up_save[1]
         gu_row_stride = cutlass.Int64(gu_cols)
-        u0 = pack_bf16x2_f32(gate0, up0)
-        u1 = pack_bf16x2_f32(gate1, up1)
-        u2 = pack_bf16x2_f32(gate2, up2)
-        u3 = pack_bf16x2_f32(gate3, up3)
+        u0 = self._pack_fc1_snapshot(gate0, up0)
+        u1 = self._pack_fc1_snapshot(gate1, up1)
+        u2 = self._pack_fc1_snapshot(gate2, up2)
+        u3 = self._pack_fc1_snapshot(gate3, up3)
 
         odd_g = (lane_g & cutlass.Int32(1)) != cutlass.Int32(0)
         col_pair = save_col_base + (dp_in_cta & cutlass.Int32(-2))
@@ -1104,7 +1135,8 @@ class Sm120SwapABSwigluMxfp8Fc12Kernel:
             addr01 = gu_save_base + (
                 cutlass.Int64(pool_r01) * gu_row_stride + cutlass.Int64(col_pair)
             ) * cutlass.Int64(4)
-            st_global_v2_b32_raw(addr01, lo01, hi01)
+            if cutlass.Int64(pool_r01) < gu_capacity:
+                st_global_v2_b32_raw(addr01, lo01, hi01)
 
         send23 = u3
         if odd_g:
@@ -1126,7 +1158,8 @@ class Sm120SwapABSwigluMxfp8Fc12Kernel:
             addr23 = gu_save_base + (
                 cutlass.Int64(pool_r23) * gu_row_stride + cutlass.Int64(col_pair)
             ) * cutlass.Int64(4)
-            st_global_v2_b32_raw(addr23, lo23, hi23)
+            if cutlass.Int64(pool_r23) < gu_capacity:
+                st_global_v2_b32_raw(addr23, lo23, hi23)
 
     @cute.jit
     def _launch_sm120_inline_fc12(

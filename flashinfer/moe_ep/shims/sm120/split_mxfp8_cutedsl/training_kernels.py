@@ -16,9 +16,13 @@ from .weights import FP8_DTYPE, SCALE_BLOCK, round_up
 
 
 @triton.jit
-def _quant32_e4m3(x_32x32):
+def _quant32_e4m3(x_32x32, REPLAY_FC1: tl.constexpr = False):
     """Quantize FP32 ``[32, 32]`` tile along ``axis=1`` into ``(e4m3[32, 32], ue8m0[32])``."""
     raw_amax = tl.max(tl.abs(x_32x32), axis=1)
+    if REPLAY_FC1:
+        # Match _stage_bf16_inputs_kernel, including the scale of zero blocks.
+        # Gradients and the transposed X for dW13 retain their own range.
+        raw_amax = tl.maximum(raw_amax, 1.0e-4)
     has_nz = raw_amax > 0.0
     amax = tl.maximum(raw_amax, 1.0e-30)
     bits = (amax / 448.0).to(tl.uint32, bitcast=True)
@@ -93,20 +97,14 @@ def _quantize_2d_mxfp8_kernel(
     )
     q_flat = tl.reshape(q_grp, [BLOCK_M, BLOCKS_K * 32]).to(tl.float8e4nv)
 
-    q_ptrs = (
-        Q_ptr
-        + rows[:, None].to(tl.int64) * stride_qm
-        + cols[None, :].to(tl.int64)
-    )
+    q_ptrs = Q_ptr + rows[:, None].to(tl.int64) * stride_qm + cols[None, :].to(tl.int64)
     tl.store(q_ptrs, q_flat, mask=row_valid[:, None] & (cols[None, :] < K_OUT))
 
     exp_u8 = tl.where(row_valid[:, None] & ((k_blks * 32)[None, :] < K), exp, 127).to(
         tl.uint8
     )
     sf_ptrs = (
-        SF_ptr
-        + rows[:, None].to(tl.int64) * stride_sfb
-        + k_blks[None, :].to(tl.int64)
+        SF_ptr + rows[:, None].to(tl.int64) * stride_sfb + k_blks[None, :].to(tl.int64)
     )
     tl.store(sf_ptrs, exp_u8, mask=row_valid[:, None] & kb_in_out[None, :])
 
@@ -201,17 +199,16 @@ def _quantize_3d_rowwise_mxfp8_kernel(
     )
     w_grp = tl.reshape(w, [BLOCK_R, BLOCKS_C, 32])
 
-    raw_amax = tl.max(tl.abs(w_grp), axis=2)
-    has_nz = raw_amax > 0.0
-    amax = tl.maximum(raw_amax, 1.0e-30)
+    # W13 replay must match the forward _fused_quantize_fwd_weight_kernel.
+    amax = tl.maximum(tl.max(tl.abs(w_grp), axis=2), 1.0e-4)
     scale_bits = (amax / 448.0).to(tl.uint32, bitcast=True)
     exp = ((scale_bits >> 23) & 0xFF) + ((scale_bits & 0x7FFFFF) != 0).to(tl.uint32)
-    exp = tl.where(has_nz, tl.minimum(tl.maximum(exp, 1), 254), 127)
+    exp = tl.minimum(tl.maximum(exp, 1), 254)
     rounded_scale = (exp << 23).to(tl.float32, bitcast=True)
 
     active = row_valid[:, None] & ((c_blks * 32)[None, :] < C)
     q_grp = tl.where(
-        (active & has_nz)[:, :, None],
+        active[:, :, None],
         w_grp * (1.0 / rounded_scale)[:, :, None],
         0.0,
     )
@@ -232,7 +229,9 @@ def _quantize_3d_rowwise_mxfp8_kernel(
         + rows[:, None].to(tl.int64) * sf_cols
         + kb_cols[None, :].to(tl.int64)
     )
-    tl.store(sf_ptrs, exp_u8, mask=(rows[:, None] < R_OUT) & (kb_cols[None, :] < sf_cols))
+    tl.store(
+        sf_ptrs, exp_u8, mask=(rows[:, None] < R_OUT) & (kb_cols[None, :] < sf_cols)
+    )
 
 
 @triton.jit
@@ -511,7 +510,7 @@ def _fused_gather_dual_quant_bf16_kernel(
             other=0.0,
         ).to(tl.float32)
 
-        xq_r, xsf_r = _quant32_e4m3(x_tile)
+        xq_r, xsf_r = _quant32_e4m3(x_tile, REPLAY_FC1=True)
         gq_r, gsf_r = _quant32_e4m3(g_tile)
         tl.store(XRowQ_ptr + m_pad_rows[:, None] * D_PAD + d_cols64[None, :], xq_r)
         tl.store(XRowSF_ptr + m_pad_rows * sf_stride + cb, xsf_r)
@@ -676,6 +675,9 @@ def _grouped_mxfp8_nt_tma_kernel(
     BLOCK_N: tl.constexpr,
     BLOCK_K: tl.constexpr,
     GROUP_M: tl.constexpr,
+    GATE_UP_INTERMEDIATE: tl.constexpr,
+    CLAMP_VAL: tl.constexpr,
+    CLAMP_BOUNDARY_GRADS: tl.constexpr,
 ):
     pid = tl.program_id(0)
     num_pid_m = tl.load(NumTiles_ptr)
@@ -714,6 +716,15 @@ def _grouped_mxfp8_nt_tma_kernel(
         asf_ptrs += BLOCK_K // 32
         bsf_ptrs += BLOCK_K // 32
 
+    if GATE_UP_INTERMEDIATE > 0:
+        # Mirror K1's _pack_fc1_snapshot before the BF16 round-trip.
+        # The up half starts at the logical I, even for a padded GEMM.
+        up_col = pid_n * BLOCK_N + tl.arange(0, BLOCK_N) >= GATE_UP_INTERMEDIATE
+        gate_hi = acc > CLAMP_VAL if CLAMP_BOUNDARY_GRADS[0] else acc >= CLAMP_VAL
+        up_hi = acc > CLAMP_VAL if CLAMP_BOUNDARY_GRADS[1] else acc >= CLAMP_VAL
+        up_lo = acc < -CLAMP_VAL if CLAMP_BOUNDARY_GRADS[2] else acc <= -CLAMP_VAL
+        acc = tl.where(tl.where(up_col[None, :], up_hi, gate_hi), float("inf"), acc)
+        acc = tl.where(up_col[None, :] & up_lo, -float("inf"), acc)
     c_desc.store([m_row, pid_n * BLOCK_N], acc.to(tl.bfloat16))
 
 
@@ -727,8 +738,19 @@ def grouped_mxfp8_nt_gemm_tiled(
     *,
     max_tiles: int,
     out: torch.Tensor | None = None,
+    gate_up_intermediate: int | None = None,
+    gate_up_clamp: float | None = None,
 ) -> torch.Tensor:
-    """Compute tile-padded grouped ``C = A @ B[e]^T`` via SM120 Host TMA + 2-CTA/SM."""
+    """Compute grouped C = A @ B[e]^T, optionally encoding clamped FC1 for replay."""
+    boundary_grads = (True, True, True)
+    if gate_up_clamp is not None:
+        from moe_sm120_mxfp8_split.api import _clamp_boundary_grads
+
+        if not gate_up_intermediate:
+            raise ValueError(
+                "clamped FC1 replay requires the logical intermediate size"
+            )
+        boundary_grads = _clamp_boundary_grads()
     num_experts, n_pad, k_pad = b_pad_q.shape
     m_pad = max_tiles * 128
     if out is None:
@@ -758,6 +780,9 @@ def grouped_mxfp8_nt_gemm_tiled(
         BLOCK_N=block_n,
         BLOCK_K=block_k,
         GROUP_M=4,
+        GATE_UP_INTERMEDIATE=gate_up_intermediate if gate_up_clamp is not None else 0,
+        CLAMP_VAL=float(gate_up_clamp) if gate_up_clamp is not None else 0.0,
+        CLAMP_BOUNDARY_GRADS=boundary_grads,
         num_warps=4,
         num_stages=3,
     )
@@ -767,6 +792,17 @@ def grouped_mxfp8_nt_gemm_tiled(
 # ---------------------------------------------------------------------------
 # 6. Fused 32x32 SwiGLU Backward + d_topk + Row & Col Dual-Axis MXFP8 Quant
 # ---------------------------------------------------------------------------
+
+
+@triton.jit
+def _decode_clamped_fc1(gate, up, limit):
+    # Only K1 / replay's FP32 comparison decides saturation. A finite BF16
+    # snapshot can round above a non-representable limit and still need grad.
+    gate_m = (gate < float("inf")).to(tl.float32)
+    up_m = (tl.abs(up) < float("inf")).to(tl.float32)
+    gate_c = tl.minimum(gate, limit)
+    up_c = tl.minimum(tl.maximum(up, -limit), limit)
+    return gate_c, up_c, gate_m, up_m
 
 
 @triton.jit
@@ -828,10 +864,7 @@ def _fused_swiglu_bwd_dual_quant_tiled_kernel(
         ).to(tl.float32)
 
         if HAS_CLAMP:
-            gate_c = tl.minimum(gate, CLAMP_VAL)
-            up_c = tl.minimum(tl.maximum(up, -CLAMP_VAL), CLAMP_VAL)
-            gate_m = (gate <= CLAMP_VAL).to(tl.float32)
-            up_m = ((up >= -CLAMP_VAL) & (up <= CLAMP_VAL)).to(tl.float32)
+            gate_c, up_c, gate_m, up_m = _decode_clamped_fc1(gate, up, CLAMP_VAL)
         else:
             gate_c = gate
             up_c = up
@@ -1120,7 +1153,9 @@ def grouped_mxfp8_dw_gemm_tiled(
     """Compute grouped weight gradient ``dW[E, r_out, c_out]`` via Host TMA on SM120."""
     device = a_col_q.device
     if out is None:
-        out = torch.empty((num_experts, r_out, c_out), dtype=torch.bfloat16, device=device)
+        out = torch.empty(
+            (num_experts, r_out, c_out), dtype=torch.bfloat16, device=device
+        )
     if a_col_q.shape[0] == 0:
         out.zero_()
         return out
@@ -1381,10 +1416,7 @@ def _fused_swiglu_bwd_packed_dual_quant_tiled_kernel(
         ).to(tl.float32)
 
         if HAS_CLAMP:
-            gate_c = tl.minimum(gate, CLAMP_VAL)
-            up_c = tl.minimum(tl.maximum(up, -CLAMP_VAL), CLAMP_VAL)
-            gate_m = (gate <= CLAMP_VAL).to(tl.float32)
-            up_m = ((up >= -CLAMP_VAL) & (up <= CLAMP_VAL)).to(tl.float32)
+            gate_c, up_c, gate_m, up_m = _decode_clamped_fc1(gate, up, CLAMP_VAL)
         else:
             gate_c = gate
             up_c = up

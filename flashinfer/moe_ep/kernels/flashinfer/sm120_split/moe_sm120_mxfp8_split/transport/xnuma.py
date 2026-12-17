@@ -916,7 +916,14 @@ class XnumaTransport:
         MAPB = L.map_bytes
         AUXB = L.aux_row_bytes
         AUX4 = AUXB // 4
-        CSCR_B = L.cscr_bytes
+        # Workspaces can alternate span, unpaced and paced buckets. Keep
+        # scratch slots at fixed addresses across those shapes. AUX counters
+        # are local to this transport, independent of the shared GIN epoch.
+        CSCR_B = RG.cscr_bytes
+        AUX_DONE = 0
+        if CHUNK_PACE:
+            self._aux_done = torch.zeros((N,), dtype=torch.int32, device=self.epoch.device)
+            AUX_DONE = int(self._aux_done.data_ptr())
         CSMALL = CSCR_SMALL
         # Equal-row chunk partitioning for paced chunked dispatch: sorts each cross
         # owner's routed tokens by (min_local_expert, ascending token) into cscr[j]
@@ -1413,7 +1420,7 @@ class XnumaTransport:
                 cute.arch.barrier(barrier_id=0, number_of_threads=128)
                 if tid == Int32(0):
                     cute.arch.atomic_add(
-                        ptr(Int32, Int64(A["cscr"]) + Int64(j) * Int64(CSCR_B) + Int64(24), 4),
+                        ptr(Int32, Int64(AUX_DONE) + Int64(j) * Int64(4), 4),
                         Int32(1), sem="release", scope="gpu",
                     )
             cst = Int64(A["cstage"]) + Int64(j) * Int64(CSTAGE)
@@ -1557,11 +1564,12 @@ class XnumaTransport:
                                 v = cute.arch.load(rf, Int64, sem="acquire", scope="gpu")
                                 while v < epoch:
                                     v = cute.arch.load(rf, Int64, sem="acquire", scope="gpu")
-                                adp = ptr(Int32, Int64(A["cscr"]) + Int64(jp) * Int64(CSCR_B) + Int64(24), 4)
-                                want_ad = Int32(G) * Int32(epoch)
+                                adp = ptr(Int32, Int64(AUX_DONE) + Int64(jp) * Int64(4), 4)
+                                want_ad = Int32(G)
                                 av = cute.arch.load(adp, Int32, sem="acquire", scope="gpu")
                                 while av < want_ad:
                                     av = cute.arch.load(adp, Int32, sem="acquire", scope="gpu")
+                                cute.arch.store(adp, Int32(0), sem="release", scope="gpu")
                             cute.arch.barrier(barrier_id=0, number_of_threads=128)
                             rec_addr = Int64(A["txrec"]) + Int64(jp) * Int64(REC_S)
                             cnt_p = cute.make_tensor(ptr(Int32, rec_addr + Int64(REC_B + T * 4), 4), cute.make_layout(G))
@@ -1877,7 +1885,7 @@ class XnumaTransport:
                         cute.arch.barrier(barrier_id=0, number_of_threads=128)
                         if tid == Int32(0):
                             cute.arch.atomic_add(
-                                ptr(Int32, Int64(A["cscr"]) + Int64(j) * Int64(CSCR_B) + Int64(24), 4),
+                                ptr(Int32, Int64(AUX_DONE) + Int64(j) * Int64(4), 4),
                                 Int32(1), sem="release", scope="gpu",
                             )
                         cc = cc + Int32(STAGE_G)
@@ -1945,11 +1953,12 @@ class XnumaTransport:
                     v = cute.arch.load(rf, Int64, sem="acquire", scope="gpu")
                     while v < epoch:
                         v = cute.arch.load(rf, Int64, sem="acquire", scope="gpu")
-                    adp = ptr(Int32, Int64(A["cscr"]) + Int64(jp_i) * Int64(CSCR_B) + Int64(24), 4)
-                    want_ad = Int32(G) * Int32(epoch)
+                    adp = ptr(Int32, Int64(AUX_DONE) + Int64(jp_i) * Int64(4), 4)
+                    want_ad = Int32(G)
                     av = cute.arch.load(adp, Int32, sem="acquire", scope="gpu")
                     while av < want_ad:
                         av = cute.arch.load(adp, Int32, sem="acquire", scope="gpu")
+                    cute.arch.store(adp, Int32(0), sem="release", scope="gpu")
                 cute.arch.barrier(barrier_id=0, number_of_threads=128)
                 rec_addr = Int64(A["txrec"]) + Int64(jp_i) * Int64(REC_S)
                 cnt_p = cute.make_tensor(ptr(Int32, rec_addr + Int64(REC_B + T * 4), 4), cute.make_layout(G))

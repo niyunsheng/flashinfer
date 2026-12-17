@@ -5,7 +5,6 @@ from __future__ import annotations
 from typing import TYPE_CHECKING, Any
 
 import torch
-import torch.nn as nn
 
 from ......config import BootstrapConfig, FleetParams
 from ......core.kernel.base import MegaKernelBackend
@@ -51,6 +50,8 @@ class Sm120Mxfp8CutedslMegaKernelBackend(MegaKernelBackend):
         self._kernel_config = config
         if config.intermediate_size <= 0 or config.top_k <= 0:
             raise ValueError("intermediate_size and top_k must be positive")
+        if config.top_k > 32:
+            raise ValueError("SM120 MXFP8 dispatch requires top_k <= 32")
         if config.kind != "mxfp8_e4m3":
             raise ValueError(
                 f"sm120_mxfp8_mxfp8_bf16_cutedsl supports only kind='mxfp8_e4m3', got {config.kind!r}"
@@ -98,13 +99,20 @@ class Sm120Mxfp8CutedslMegaKernelBackend(MegaKernelBackend):
                     "requires unquantized BF16/FP16/FP32 weights, got PrequantizedMoEWeights"
                 )
             return False
-        return bool(
-            self._kernel_config.trainable
-            or isinstance(weights.w13, nn.Parameter)
-            or isinstance(weights.w2, nn.Parameter)
-            or weights.w13.requires_grad
-            or weights.w2.requires_grad
+        masters = (weights.w13, weights.w2)
+        # An nn.Parameter created in inference_mode can report requires_grad
+        # even though it has no version counter and cannot be saved for backward.
+        retain = self._kernel_config.trainable or any(
+            (isinstance(w, torch.nn.Parameter) or w.requires_grad)
+            and not w.is_inference()
+            for w in masters
         )
+        if retain and any(w.is_inference() for w in masters):
+            raise MoEEpConfigError(
+                "SM120 MXFP8 training requires master weights created outside "
+                "torch.inference_mode()"
+            )
+        return retain
 
     def preprocess_weights(
         self, weights: MoEWeightPack, fleet_params: FleetParams
@@ -142,6 +150,11 @@ class Sm120Mxfp8CutedslMegaKernelBackend(MegaKernelBackend):
         bootstrap: BootstrapConfig,
         fleet_params: FleetParams,
     ) -> None:
+        if self._kernel_config.trainable:
+            raise MoEEpConfigError(
+                "SM120 MXFP8 trainable=True requires unquantized master weights. "
+                "Omit MegaConfig.transformed_weights and enable preprocess_weights."
+            )
         validate_transformed_mega_weights(
             transformed_weights,
             hidden_size=fleet_params.token_hidden_size,
@@ -180,6 +193,10 @@ class Sm120Mxfp8CutedslMegaKernelBackend(MegaKernelBackend):
         *,
         quantize_input: bool,
     ) -> None:
+        if tensors.topk_ids.ndim != 2 or tensors.topk_weights.ndim != 2:
+            raise MoEEpConfigError(
+                "topk_ids and topk_weights must be 2D [tokens, top_k]"
+            )
         validate_forward_inputs(
             tensors.hidden_states,
             tensors.topk_ids,
@@ -255,6 +272,7 @@ class Sm120Mxfp8CutedslMegaKernelBackend(MegaKernelBackend):
         self,
         workspace: Any,
         transformed_weights: "TransformedWeights",
+        expert_counts: list[int],
     ) -> tuple[
         torch.Tensor,
         torch.Tensor,
@@ -277,6 +295,7 @@ class Sm120Mxfp8CutedslMegaKernelBackend(MegaKernelBackend):
         ) = run_split_mega_moe_with_saved_fc1(
             workspace,
             transformed_weights,
+            expert_counts=expert_counts,
             output=None,
         )
         return (
@@ -306,12 +325,15 @@ class Sm120Mxfp8CutedslMegaKernelBackend(MegaKernelBackend):
             or (
                 master_weights is not None
                 and (
-                    master_weights.w13.requires_grad
-                    or master_weights.w2.requires_grad
+                    master_weights.w13.requires_grad or master_weights.w2.requires_grad
                 )
             )
         )
-        if not any_grad:
+        # Explicit EP training must include ranks with no local gradients in
+        # the collective gradient-mask check before launching the forward.
+        if not any_grad and not (
+            self._kernel_config.trainable and self.ep_world_size > 1
+        ):
             return False
         if torch.cuda.is_current_stream_capturing():
             raise MoEEpConfigError(

@@ -73,7 +73,25 @@ from .jit_config import Sm120JitConfig
 # ABI56: fused single-kernel decode (B3, split_role="fused") for p2p_split T<=16
 # and pure-ratio L2 prefetch scaling.
 # ABI60: optional training forward save_fc1_gate_up (bf16x2 pre-clamp gate/up + expert counts).
-KERNEL_CACHE_ABI = 60
+# ABI61: shared peer barrier generations and indirect, clamp-aware training snapshots.
+# ABI62: specialize the training clamp mask for the installed PyTorch.
+KERNEL_CACHE_ABI = 62
+
+
+@lru_cache(maxsize=1)
+def _clamp_boundary_grads() -> tuple[bool, bool, bool]:
+    """Probe gate upper, up upper and up lower equality gradients once on CPU."""
+    import torch
+
+    # PyTorch changed its clamp subgradient at equality. Construction can run
+    # under no_grad, inference_mode or a custom autograd.Function.
+    with torch.inference_mode(False), torch.enable_grad():
+        x = torch.tensor(
+            [1.0, 1.0, -1.0], device="cpu", dtype=torch.float32, requires_grad=True
+        )
+        y = x[0].clamp(max=1.0) + x[1:].clamp(min=-1.0, max=1.0).sum()
+        (grad,) = torch.autograd.grad(y, x)
+    return tuple(bool(v) for v in grad.tolist())
 
 
 @dataclass(frozen=True)
@@ -119,6 +137,9 @@ class MegaMoEProblemSpec:
             )
         if not 0 <= self.expert_parallel_rank < self.expert_parallel_size:
             raise ValueError("expert_parallel_rank is outside the EP group")
+        # Each dispatch warp processes 32 // num_topk complete tokens.
+        if self.num_topk > 32:
+            raise ValueError("SM120 MXFP8 dispatch requires num_topk <= 32")
         if self.num_topk > self.num_total_experts:
             raise ValueError("num_topk cannot exceed num_total_experts")
         if self.hidden % 32 or self.intermediate % 64:
@@ -184,7 +205,7 @@ class MegaMoECompileSpec:
             raise ValueError("kernel SM partition must be non-empty")
 
     def canonical_dict(self) -> Dict[str, Any]:
-        return {
+        result = {
             "cache_abi": KERNEL_CACHE_ABI,
             "architecture": "sm_120a",
             "weight_dtype": "mxfp8_e4m3_block32_e8m0",
@@ -195,6 +216,9 @@ class MegaMoECompileSpec:
             "jit": self.jit.canonical_dict(),
             "build": asdict(self.build),
         }
+        if self.build.save_fc1_gate_up and self.problem.gate_up_clamp is not None:
+            result["clamp_boundary_grads"] = _clamp_boundary_grads()
+        return result
 
     @cached_property
     def cache_key(self) -> str:
