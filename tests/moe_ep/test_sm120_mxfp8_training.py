@@ -257,14 +257,44 @@ def test_sm120_mxfp8_single_rank_fwd_bwd_accuracy(
             gate_up_clamp=gate_up_clamp,
         )
 
-        assert _cosine_similarity(out, ref_out) > 0.995
-        assert _cosine_similarity(x.grad, ref_dx) > 0.992
-        assert _cosine_similarity(topk_w.grad, ref_dtw) > 0.995
-        assert _cosine_similarity(w13.grad, ref_dw13) > 0.992
-        assert _cosine_similarity(w2.grad, ref_dw2) > 0.992
+        min_dw_cos = 0.9965 if gate_up_clamp is None else 0.994
+        assert _cosine_similarity(out, ref_out) > 0.996
+        assert _cosine_similarity(x.grad, ref_dx) > 0.995
+        assert _cosine_similarity(topk_w.grad, ref_dtw) > 0.996
+        assert _cosine_similarity(w13.grad, ref_dw13) > min_dw_cos
+        assert _cosine_similarity(w2.grad, ref_dw2) > 0.9965
         # Masked slots must receive exact zero routing gradient
         assert float(topk_w.grad[0, -1].item()) == 0.0
         assert torch.all(topk_w.grad[13, 1:] == 0.0)
+
+        # Tiny upstream gradient (1e-6) must preserve UE8M0 dynamic range without scale floor clipping
+        if gate_up_clamp is None and intermediate == 512:
+            x.grad = None
+            topk_w.grad = None
+            w13.grad = None
+            w2.grad = None
+            grad_tiny = (grad_out.float() * 1e-6).to(torch.bfloat16)
+            out_tiny = layer(
+                MoEEpTensors(
+                    hidden_states=x,
+                    topk_ids=topk_ids,
+                    topk_weights=topk_w,
+                )
+            )
+            out_tiny.backward(grad_tiny)
+            _, ref_dx_t, _, ref_dw13_t, ref_dw2_t = _reference_moe_fwd_bwd_local(
+                x,
+                topk_ids,
+                topk_w,
+                w13,
+                w2,
+                grad_tiny,
+                intermediate=intermediate,
+                gate_up_clamp=gate_up_clamp,
+            )
+            assert _cosine_similarity(x.grad, ref_dx_t) > 0.995
+            assert _cosine_similarity(w13.grad, ref_dw13_t) > 0.996
+            assert _cosine_similarity(w2.grad, ref_dw2_t) > 0.996
     finally:
         layer.destroy()
 
@@ -519,11 +549,11 @@ def test_sm120_mxfp8_multirank_ep_fwd_bwd_and_step(intermediate: int) -> None:
 
         assert x.grad is not None and topk_w.grad is not None
         assert w13.grad is not None and w2.grad is not None
-        assert _cosine_similarity(out, ref_out) > 0.995, f"rank {rank} fwd cos low"
-        assert _cosine_similarity(x.grad, ref_dx) > 0.992, f"rank {rank} dx cos low"
-        assert _cosine_similarity(topk_w.grad, ref_dtw) > 0.995, f"rank {rank} dtw cos low"
-        assert _cosine_similarity(w13.grad, ref_dw13) > 0.992, f"rank {rank} dw13 cos low"
-        assert _cosine_similarity(w2.grad, ref_dw2) > 0.992, f"rank {rank} dw2 cos low"
+        assert _cosine_similarity(out, ref_out) > 0.996, f"rank {rank} fwd cos low"
+        assert _cosine_similarity(x.grad, ref_dx) > 0.995, f"rank {rank} dx cos low"
+        assert _cosine_similarity(topk_w.grad, ref_dtw) > 0.996, f"rank {rank} dtw cos low"
+        assert _cosine_similarity(w13.grad, ref_dw13) > 0.995, f"rank {rank} dw13 cos low"
+        assert _cosine_similarity(w2.grad, ref_dw2) > 0.9965, f"rank {rank} dw2 cos low"
     finally:
         layer.destroy()
 
