@@ -92,6 +92,67 @@ def _reference_moe_fwd_bwd_local(
 
 
 @pytest.mark.arch_sm120
+def test_backward_nt_tiled_scales_match_linear() -> None:
+    """Verify saved dY, transposed weights and mixed-layout replay bit for bit."""
+    _require_sm120_w8a8_green_context()
+    if int(os.environ.get("WORLD_SIZE", "1")) != 1:
+        pytest.skip("single-rank unit test")
+
+    from flashinfer.moe_ep.shims.sm120.split_mxfp8_cutedsl.training_kernels import (
+        fused_gather_dy_quant_pool_bf16,
+        grouped_mxfp8_nt_gemm_tiled,
+        quantize_2d_mxfp8,
+        transpose_and_quantize_3d_mxfp8,
+    )
+
+    gen = torch.Generator(device="cuda").manual_seed(456)
+
+    def values(*shape):
+        # Give neighboring scale blocks different exponents.
+        shifts = torch.randint(-10, 11, shape, generator=gen, device="cuda")
+        return torch.exp2(shifts.float()).repeat_interleave(32, -1).bfloat16()
+
+    dy = values(138, 6)
+    w = values(2, 160, 6).transpose(1, 2).contiguous()
+    _, a, sf_a, _, _ = fused_gather_dy_quant_pool_bf16(
+        dy,
+        torch.arange(138, dtype=torch.int64, device="cuda"),
+        torch.ones(138, device="cuda"),
+        None,
+        torch.tensor([0, 105], device="cuda", dtype=torch.int32),
+        torch.tensor([105, 33], device="cuda", dtype=torch.int32),
+        num_src_rows=138,
+        max_tokens_per_rank=138,
+        max_tiles=2,
+        hidden=192,
+        need_gw_col=False,
+    )
+    rows = torch.zeros((256, 192), dtype=torch.bfloat16, device="cuda")
+    rows[:105] = dy[:105]
+    rows[128:161] = dy[105:]
+    a_ref, sf_a_ref = quantize_2d_mxfp8(rows, pad_cols_to_128=True)
+    b, sf_b = transpose_and_quantize_3d_mxfp8(
+        w, out_sft=torch.empty((2, 2, 4, 128, 2), device="cuda", dtype=torch.uint8)
+    )
+    b_ref, sf_b_ref = transpose_and_quantize_3d_mxfp8(w)
+    assert torch.equal(a.view(torch.uint8), a_ref.view(torch.uint8))
+    assert torch.equal(b.view(torch.uint8), b_ref.view(torch.uint8))
+    assert torch.equal(sf_a.transpose(-3, -2).reshape_as(sf_a_ref), sf_a_ref)
+    assert torch.equal(sf_b.transpose(-3, -2).reshape_as(sf_b_ref), sf_b_ref)
+    experts = torch.tensor([1, 0], dtype=torch.int32, device="cuda")
+    active = torch.tensor([2], dtype=torch.int32, device="cuda")
+
+    def gemm(lhs_sf, rhs_sf):
+        return grouped_mxfp8_nt_gemm_tiled(
+            a, lhs_sf, b, rhs_sf, experts, active, max_tiles=2
+        )
+
+    expected = gemm(sf_a_ref, sf_b_ref)
+    assert torch.equal(gemm(sf_a, sf_b), expected)
+    assert torch.equal(gemm(sf_a_ref, sf_b), expected)
+
+
+@pytest.mark.arch_sm120
 @pytest.mark.parametrize("intermediate", (256, 320))
 def test_fused_weight_quantizer_matches_reference(intermediate: int) -> None:
     _require_sm120_w8a8_green_context()
@@ -444,8 +505,12 @@ def test_sm120_mxfp8_sparse_empty_experts_and_multilayer_optimizer() -> None:
 
 @pytest.mark.gpu_resources(count=8, launcher="torchrun", ranks=8)
 @pytest.mark.arch_sm120
-@pytest.mark.parametrize("intermediate", (512, 320))
-def test_sm120_mxfp8_multirank_ep_fwd_bwd_and_step(intermediate: int) -> None:
+@pytest.mark.parametrize(
+    ("intermediate", "pipeline"), [(512, False), (320, False), (320, True)]
+)
+def test_sm120_mxfp8_multirank_ep_fwd_bwd_and_step(
+    intermediate: int, pipeline: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
     _require_sm120_w8a8_green_context()
     import torch.distributed as dist
 
@@ -464,6 +529,12 @@ def test_sm120_mxfp8_multirank_ep_fwd_bwd_and_step(intermediate: int) -> None:
         MoEWeightPack,
         Sm120_Mxfp8_Mxfp8_Bf16_Cutedsl_MegaMoeConfig,
     )
+
+    if pipeline:
+        from flashinfer.moe_ep.shims.sm120.split_mxfp8_cutedsl import training_runtime
+
+        # Exercise the large-batch schedule on a small FP32 reference.
+        monkeypatch.setattr(training_runtime, "_dy_expert_ends", lambda *_: (2, 4))
 
     hidden = 512
     local_experts = 4
@@ -485,6 +556,10 @@ def test_sm120_mxfp8_multirank_ep_fwd_bwd_and_step(intermediate: int) -> None:
     )
     tw_raw, topk_ids = torch.topk(scores, topk, dim=-1)
     topk_ids = topk_ids.to(torch.int32)
+    if pipeline:
+        # One peer owns both ranges. Its earliest dY must also
+        # supply the later range, with no duplicate dX or dTopK.
+        topk_ids[1] = torch.tensor([3, 1, 0, 2], device="cuda")
     topk_ids[0, -1] = -1
     topk_w = torch.softmax(tw_raw, dim=-1).detach().requires_grad_(True)
     grad_out = (
@@ -585,7 +660,9 @@ def test_sm120_mxfp8_multirank_ep_fwd_bwd_and_step(intermediate: int) -> None:
         x.grad = topk_w.grad = None
         skewed = torch.full_like(topk_ids, -1)
         if rank != world_size - 1:
-            skewed[:, 0] = 0
+            # The pipeline case leaves every prefix empty. Even ranks with
+            # no payload must issue the same collectives and wait for dY.
+            skewed[:, 0] = local_experts - 1 if pipeline else 0
         skew_out = layer(
             MoEEpTensors(hidden_states=x, topk_ids=skewed, topk_weights=topk_w)
         )

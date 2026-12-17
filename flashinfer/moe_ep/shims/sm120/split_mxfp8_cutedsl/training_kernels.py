@@ -235,6 +235,19 @@ def _quantize_3d_rowwise_mxfp8_kernel(
 
 
 @triton.jit
+def _store_m128_k64_sf(ptr, tile_id, in_tile_m, k_block, sf, SF_STRIDE: tl.constexpr):
+    # Adjacent rows share 32-byte sectors. The NT GEMM reads both K32
+    # scale bytes together, using the same pair layout as its K64 loop.
+    offsets = (
+        tile_id.to(tl.int64) * (128 * SF_STRIDE)
+        + (k_block // 2) * 256
+        + in_tile_m * 2
+        + (k_block % 2)
+    )
+    tl.store(ptr + offsets, sf)
+
+
+@triton.jit
 def _transpose_and_quantize_3d_mxfp8_kernel(
     W_ptr,
     QT_ptr,
@@ -246,6 +259,7 @@ def _transpose_and_quantize_3d_mxfp8_kernel(
     C,
     C_OUT: tl.constexpr,
     R_OUT: tl.constexpr,
+    TILED_SF: tl.constexpr,
 ):
     """Transpose ``W[E, R, C] -> WT[E, C_OUT, R_OUT]`` and quantize along ``R_OUT`` in 32x32 tiles."""
     pid_c = tl.program_id(0)
@@ -277,13 +291,17 @@ def _transpose_and_quantize_3d_mxfp8_kernel(
     tl.store(qt_ptrs, q_t, mask=offs_c[:, None] < C_OUT)
 
     sf_cols: tl.constexpr = R_OUT // 32
-    sft_ptrs = (
-        SFT_ptr
-        + pid_e.to(tl.int64) * (C_OUT * sf_cols)
-        + offs_c.to(tl.int64) * sf_cols
-        + pid_rb
-    )
-    tl.store(sft_ptrs, exp_u8, mask=offs_c < C_OUT)
+    if TILED_SF:
+        tile = pid_e * (C_OUT // 128) + pid_c // 4
+        _store_m128_k64_sf(SFT_ptr, tile, offs_c % 128, pid_rb, exp_u8, sf_cols)
+    else:
+        sft_ptrs = (
+            SFT_ptr
+            + pid_e.to(tl.int64) * (C_OUT * sf_cols)
+            + offs_c.to(tl.int64) * sf_cols
+            + pid_rb
+        )
+        tl.store(sft_ptrs, exp_u8, mask=offs_c < C_OUT)
 
 
 def quantize_3d_rowwise_mxfp8(
@@ -349,6 +367,7 @@ def transpose_and_quantize_3d_mxfp8(
         c,
         C_OUT=c_out,
         R_OUT=r_out,
+        TILED_SF=out_sft.ndim == 5,
         num_warps=4,
     )
     return out_qt, out_sft
@@ -675,13 +694,18 @@ def _grouped_mxfp8_nt_tma_kernel(
     BLOCK_N: tl.constexpr,
     BLOCK_K: tl.constexpr,
     GROUP_M: tl.constexpr,
+    TILED_A_SF: tl.constexpr,
+    TILED_B_SF: tl.constexpr,
     GATE_UP_INTERMEDIATE: tl.constexpr,
     CLAMP_VAL: tl.constexpr,
     CLAMP_BOUNDARY_GRADS: tl.constexpr,
 ):
     pid = tl.program_id(0)
-    num_pid_m = tl.load(NumTiles_ptr)
     num_pid_n: tl.constexpr = N_PAD // BLOCK_N
+    if NumTiles_ptr is None:
+        num_pid_m = tl.num_programs(0) // num_pid_n
+    else:
+        num_pid_m = tl.load(NumTiles_ptr)
     if pid >= num_pid_m * num_pid_n:
         return
 
@@ -703,8 +727,31 @@ def _grouped_mxfp8_nt_tma_kernel(
     offs_bn = b_row + tl.arange(0, BLOCK_N)
     offs_ksf = tl.arange(0, BLOCK_K // 32)
 
-    asf_ptrs = A_sf_ptr + offs_m[:, None].to(tl.int64) * ksf_stride + offs_ksf[None, :]
-    bsf_ptrs = B_sf_ptr + offs_bn[:, None].to(tl.int64) * ksf_stride + offs_ksf[None, :]
+    if TILED_A_SF:
+        # Read the two scale bytes per row in one contiguous 256-byte tile.
+        tl.static_assert(BLOCK_M == 128 and BLOCK_K == 64)
+        asf_ptrs = (
+            A_sf_ptr
+            + m_row.to(tl.int64) * ksf_stride
+            + tl.arange(0, BLOCK_M)[:, None] * 2
+            + offs_ksf[None, :]
+        )
+    else:
+        asf_ptrs = (
+            A_sf_ptr + offs_m[:, None].to(tl.int64) * ksf_stride + offs_ksf[None, :]
+        )
+    if TILED_B_SF:
+        tl.static_assert(BLOCK_N == 128 and BLOCK_K == 64)
+        bsf_ptrs = (
+            B_sf_ptr
+            + b_row.to(tl.int64) * ksf_stride
+            + tl.arange(0, BLOCK_N)[:, None] * 2
+            + offs_ksf[None, :]
+        )
+    else:
+        bsf_ptrs = (
+            B_sf_ptr + offs_bn[:, None].to(tl.int64) * ksf_stride + offs_ksf[None, :]
+        )
 
     acc = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.float32)
     for k0 in range(0, K_PAD, BLOCK_K):
@@ -713,8 +760,8 @@ def _grouped_mxfp8_nt_tma_kernel(
         a_sf = tl.load(asf_ptrs)
         b_sf = tl.load(bsf_ptrs)
         acc = tl.dot_scaled(a, a_sf, "e4m3", tl.trans(b), b_sf, "e4m3", acc)
-        asf_ptrs += BLOCK_K // 32
-        bsf_ptrs += BLOCK_K // 32
+        asf_ptrs += BLOCK_M * 2 if TILED_A_SF else BLOCK_K // 32
+        bsf_ptrs += BLOCK_N * 2 if TILED_B_SF else BLOCK_K // 32
 
     if GATE_UP_INTERMEDIATE > 0:
         # Mirror K1's _pack_fc1_snapshot before the BF16 round-trip.
@@ -734,14 +781,19 @@ def grouped_mxfp8_nt_gemm_tiled(
     b_pad_q: torch.Tensor,
     b_pad_sf: torch.Tensor,
     tile_exp: torch.Tensor,
-    num_active_tiles: torch.Tensor,
+    num_active_tiles: torch.Tensor | None,
     *,
     max_tiles: int,
     out: torch.Tensor | None = None,
     gate_up_intermediate: int | None = None,
     gate_up_clamp: float | None = None,
 ) -> torch.Tensor:
-    """Compute grouped C = A @ B[e]^T, optionally encoding clamped FC1 for replay."""
+    """Compute grouped C = A @ B[e]^T, optionally encoding clamped FC1 for replay.
+
+    A saved expert range has an exact launch grid (num_active_tiles=None).
+    Recompute may overlaunch and use the device-resident active tile count.
+    Scales are linear or tiled as [..., rows/128, K/64, 128, 2].
+    """
     boundary_grads = (True, True, True)
     if gate_up_clamp is not None:
         from moe_sm120_mxfp8_split.api import _clamp_boundary_grads
@@ -770,7 +822,7 @@ def grouped_mxfp8_nt_gemm_tiled(
         a_desc,
         a_pad_sf,
         b_desc,
-        b_pad_sf.view(num_experts * n_pad, k_pad // 32),
+        b_pad_sf,
         c_desc,
         tile_exp,
         num_active_tiles,
@@ -780,6 +832,8 @@ def grouped_mxfp8_nt_gemm_tiled(
         BLOCK_N=block_n,
         BLOCK_K=block_k,
         GROUP_M=4,
+        TILED_A_SF=a_pad_sf.ndim == 4,
+        TILED_B_SF=b_pad_sf.ndim == 5,
         GATE_UP_INTERMEDIATE=gate_up_intermediate if gate_up_clamp is not None else 0,
         CLAMP_VAL=float(gate_up_clamp) if gate_up_clamp is not None else 0.0,
         CLAMP_BOUNDARY_GRADS=boundary_grads,
@@ -1264,7 +1318,7 @@ def _fused_gather_dy_quant_pool_bf16_kernel(
 
         gq_r, gsf_r = _quant32_e4m3(g_tile)
         tl.store(GRowQ_ptr + m_pad_rows[:, None] * D_PAD + d_cols64[None, :], gq_r)
-        tl.store(GRowSF_ptr + m_pad_rows * sf_stride + cb, gsf_r)
+        _store_m128_k64_sf(GRowSF_ptr, t_id, in_tile_m, cb, gsf_r, sf_stride)
 
         if NEED_GW_COL:
             w = tl.load(PoolTopkW_ptr + pool_rows, mask=m_valid, other=0.0).to(
@@ -1277,10 +1331,28 @@ def _fused_gather_dy_quant_pool_bf16_kernel(
         zero_q = tl.zeros((32, 32), dtype=tl.float8e4nv)
         id_sf = tl.full((32,), 127, dtype=tl.uint8)
         tl.store(GRowQ_ptr + m_pad_rows[:, None] * D_PAD + d_cols64[None, :], zero_q)
-        tl.store(GRowSF_ptr + m_pad_rows * sf_stride + cb, id_sf)
+        _store_m128_k64_sf(GRowSF_ptr, t_id, in_tile_m, cb, id_sf, sf_stride)
         if NEED_GW_COL:
             tl.store(GWColQ_ptr + col_rows[:, None] * 128 + m_col_offs[None, :], zero_q)
             tl.store(GWColSF_ptr + col_rows * 4 + mb, id_sf)
+
+
+def _column_pair(
+    tiles: int,
+    width: int,
+    device: torch.device,
+    enabled: bool,
+    out: tuple[torch.Tensor, torch.Tensor] | None = None,
+) -> tuple[torch.Tensor | None, torch.Tensor | None]:
+    """Allocate M128 column data or reuse a range of the full dW input."""
+    if not enabled:
+        return None, None
+    if out is not None:
+        return out
+    return (
+        torch.empty((tiles * width, 128), dtype=FP8_DTYPE, device=device),
+        torch.empty((tiles * width, 4), dtype=torch.uint8, device=device),
+    )
 
 
 def fused_gather_dy_quant_pool_bf16(
@@ -1296,6 +1368,8 @@ def fused_gather_dy_quant_pool_bf16(
     max_tiles: int,
     hidden: int,
     need_gw_col: bool,
+    out_key: torch.Tensor | None = None,
+    out_gw: tuple[torch.Tensor, torch.Tensor] | None = None,
 ) -> tuple[
     torch.Tensor,
     torch.Tensor,
@@ -1308,19 +1382,16 @@ def fused_gather_dy_quant_pool_bf16(
     d_pad = round_up(hidden, 128)
     m_pad = max_tiles * 128
 
-    m_pad_row_key = torch.empty((m_pad,), dtype=torch.int32, device=device)
+    m_pad_row_key = (
+        out_key
+        if out_key is not None
+        else torch.empty((m_pad,), dtype=torch.int32, device=device)
+    )
     g_row_q = torch.empty((m_pad, d_pad), dtype=FP8_DTYPE, device=device)
-    g_row_sf = torch.empty((m_pad, d_pad // 32), dtype=torch.uint8, device=device)
-    gw_col_q = (
-        torch.empty((max_tiles * d_pad, 128), dtype=FP8_DTYPE, device=device)
-        if need_gw_col
-        else None
+    g_row_sf = torch.empty(
+        (max_tiles, d_pad // 64, 128, 2), dtype=torch.uint8, device=device
     )
-    gw_col_sf = (
-        torch.empty((max_tiles * d_pad, 4), dtype=torch.uint8, device=device)
-        if need_gw_col
-        else None
-    )
+    gw_col_q, gw_col_sf = _column_pair(max_tiles, d_pad, device, need_gw_col, out_gw)
 
     if max_tiles == 0:
         return m_pad_row_key, g_row_q, g_row_sf, gw_col_q, gw_col_sf
@@ -1462,15 +1533,17 @@ def _fused_swiglu_bwd_packed_dual_quant_tiled_kernel(
                     DGURowQ_ptr + m_pad_rows[:, None] * GU_PAD + i_cols64[None, :],
                     dg_qr,
                 )
-                tl.store(DGURowSF_ptr + m_pad_rows * gu_sf_stride + ib, dg_sfr)
+                _store_m128_k64_sf(
+                    DGURowSF_ptr, t_id, in_tile_m, ib, dg_sfr, gu_sf_stride
+                )
                 tl.store(
                     DGURowQ_ptr
                     + m_pad_rows[:, None] * GU_PAD
                     + (I + i_cols64)[None, :],
                     du_qr,
                 )
-                tl.store(
-                    DGURowSF_ptr + m_pad_rows * gu_sf_stride + (i_blocks + ib), du_sfr
+                _store_m128_k64_sf(
+                    DGURowSF_ptr, t_id, in_tile_m, i_blocks + ib, du_sfr, gu_sf_stride
                 )
 
             if NEED_DW13:
@@ -1505,7 +1578,9 @@ def _fused_swiglu_bwd_packed_dual_quant_tiled_kernel(
                         DGURowQ_ptr + m_pad_rows[:, None] * GU_PAD + gu_cols[None, :],
                         zero_q,
                     )
-                    tl.store(DGURowSF_ptr + m_pad_rows * gu_sf_stride + gu_blk, id_sf)
+                    _store_m128_k64_sf(
+                        DGURowSF_ptr, t_id, in_tile_m, gu_blk, id_sf, gu_sf_stride
+                    )
                 if NEED_DW13:
                     gu_rows = t_id.to(tl.int64) * GU_PAD + gu_cols
                     tl.store(
@@ -1533,6 +1608,9 @@ def fused_swiglu_bwd_packed_dual_quant_tiled(
     need_dx: bool,
     need_dw2: bool,
     need_dw13: bool,
+    out_dtopk: torch.Tensor | None = None,
+    out_act: tuple[torch.Tensor, torch.Tensor] | None = None,
+    out_dgu: tuple[torch.Tensor, torch.Tensor] | None = None,
 ) -> tuple[
     torch.Tensor | None,
     torch.Tensor | None,
@@ -1548,41 +1626,23 @@ def fused_swiglu_bwd_packed_dual_quant_tiled(
     gu_pad = round_up(2 * intermediate, 128)
     m_pad = max_tiles * 128
 
-    dtopk_row = (
-        torch.zeros((num_dtopk_rows, top_k), dtype=torch.float32, device=device)
-        if need_dtopk
-        else None
-    )
+    dtopk_row = out_dtopk
+    if need_dtopk and dtopk_row is None:
+        dtopk_row = torch.zeros(
+            (num_dtopk_rows, top_k), dtype=torch.float32, device=device
+        )
     dgu_row_q = (
         torch.empty((m_pad, gu_pad), dtype=FP8_DTYPE, device=device)
         if need_dx
         else None
     )
     dgu_row_sf = (
-        torch.empty((m_pad, gu_pad // 32), dtype=torch.uint8, device=device)
+        torch.empty((max_tiles, gu_pad // 64, 128, 2), dtype=torch.uint8, device=device)
         if need_dx
         else None
     )
-    act_col_q = (
-        torch.empty((max_tiles * i_pad, 128), dtype=FP8_DTYPE, device=device)
-        if need_dw2
-        else None
-    )
-    act_col_sf = (
-        torch.empty((max_tiles * i_pad, 4), dtype=torch.uint8, device=device)
-        if need_dw2
-        else None
-    )
-    dgu_col_q = (
-        torch.empty((max_tiles * gu_pad, 128), dtype=FP8_DTYPE, device=device)
-        if need_dw13
-        else None
-    )
-    dgu_col_sf = (
-        torch.empty((max_tiles * gu_pad, 4), dtype=torch.uint8, device=device)
-        if need_dw13
-        else None
-    )
+    act_col_q, act_col_sf = _column_pair(max_tiles, i_pad, device, need_dw2, out_act)
+    dgu_col_q, dgu_col_sf = _column_pair(max_tiles, gu_pad, device, need_dw13, out_dgu)
 
     if max_tiles == 0:
         return (

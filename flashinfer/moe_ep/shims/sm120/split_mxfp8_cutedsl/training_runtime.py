@@ -14,6 +14,7 @@ import triton
 import triton.language as tl
 
 from .training_kernels import (
+    _column_pair,
     build_m128_tile_schedule,
     fused_gather_dual_quant_bf16,
     fused_gather_dy_quant_pool_bf16,
@@ -347,7 +348,7 @@ def _get_backward_shared_scratch(
                     (local_experts, i_pad128, d_pad128), dtype=FP8_DTYPE, device=device
                 ),
                 w2_col_sf=torch.empty(
-                    (local_experts, i_pad128, d_pad128 // SCALE_BLOCK),
+                    (local_experts, i_pad128 // 128, d_pad128 // 64, 128, 2),
                     dtype=torch.uint8,
                     device=device,
                 ),
@@ -355,7 +356,7 @@ def _get_backward_shared_scratch(
                     (local_experts, d_pad128, gu_pad128), dtype=FP8_DTYPE, device=device
                 ),
                 w13_col_sf=torch.empty(
-                    (local_experts, d_pad128, gu_pad128 // SCALE_BLOCK),
+                    (local_experts, d_pad128 // 128, gu_pad128 // 64, 128, 2),
                     dtype=torch.uint8,
                     device=device,
                 ),
@@ -486,6 +487,68 @@ def _build_pool_tile_schedule_tensors(
 # ---------------------------------------------------------------------------
 
 
+@dataclass
+class _DyPlan:
+    """Exclusive expert limits and peer-major counts for each dY exchange."""
+
+    ends: tuple[int, ...]
+    send: list[list[int]]
+    recv: list[list[int]]
+
+
+def _dy_expert_ends(
+    world_size: int,
+    local_experts: int,
+    capacity: int,
+    top_k: int,
+    intermediate: int,
+) -> tuple[int, ...]:
+    # Use common layer configuration, never a rank's current token count,
+    # routing skew or weight cache state. The first transfer also covers the
+    # weight transpose when consecutive layers share one scratch buffer.
+    if (
+        world_size == 8
+        and local_experts >= 8
+        and capacity >= 4096
+        and intermediate >= 4096
+    ):
+        # Higher top-k increases the fraction of tokens needed by both
+        # groups. A slightly smaller first group balances their transfers.
+        cut = (3 * local_experts + 4) // 8 if top_k <= 2 else (local_experts + 1) // 3
+        return cut, local_experts
+    return (local_experts,)
+
+
+def _dispatch_dy(
+    recv: torch.Tensor, send: torch.Tensor, plan: _DyPlan, group: Any
+) -> list[torch.cuda.Event]:
+    """Queue all exchanges, even if a rank has no experts or sends in a wave."""
+    if len(plan.ends) == 1:
+        dist.all_to_all_single(
+            recv,
+            send,
+            output_split_sizes=[x[0] for x in plan.recv],
+            input_split_sizes=[x[0] for x in plan.send],
+            group=group,
+        )
+        return [torch.cuda.current_stream().record_event()]
+
+    def views(tensor: torch.Tensor, counts: list[list[int]]):
+        # X and the return pass use contiguous peer segments. Views into
+        # those same segments let dY arrive in waves without a repack.
+        parts = tensor.split([sum(row) for row in counts])
+        return zip(
+            *(part.split(row) for part, row in zip(parts, counts, strict=True)),
+            strict=True,
+        )
+
+    events = []
+    for outs, ins in zip(views(recv, plan.recv), views(send, plan.send), strict=True):
+        dist.all_to_all(list(outs), list(ins), group=group)
+        events.append(torch.cuda.current_stream().record_event())
+    return events
+
+
 def _plan_training_routes(
     topk_ids: torch.Tensor,
     local_experts: int,
@@ -493,7 +556,8 @@ def _plan_training_routes(
     ep_group: Any,
     needs_grad: tuple[bool, ...],
     recompute: bool,
-) -> tuple[list[int], list[int], list[int], torch.Tensor]:
+    ends: tuple[int, ...],
+) -> tuple[list[int], torch.Tensor, _DyPlan | None]:
     """Exchange tiny routing histograms before K1 so it can write directly to owned storage.
 
     The same exchange determines both deduplicated A2A split vectors. In particular
@@ -511,13 +575,14 @@ def _plan_training_routes(
     ordered = ids.sort(dim=1).values
     duplicate = (ordered[:, 1:] == ordered[:, :-1]) & (ordered[:, 1:] >= 0)
     bad = (ids >= total_experts).any() | (ids < -1).any() | duplicate.any()
+    flags |= len(ends) << 6
     invalid_route_bit = 1 << 5
     status = bad.to(torch.int32) * invalid_route_bit + flags
+    # Fixed-width control records let every rank reject an inconsistent
+    # mode before entering a different sequence of data collectives.
+    split_counts = torch.zeros((world_size, 2), device=device, dtype=torch.int32)
     if recompute:
-        # Keep the control message shape identical across modes so mixed
-        # configurations also fail collectively, without planning unused routes.
         histogram = torch.zeros(total_experts, dtype=torch.int32, device=device)
-        sends = torch.zeros(world_size, dtype=torch.int32, device=device)
     else:
         valid = (ids >= 0) & (ids < total_experts)
         idx = torch.where(valid, ids, total_experts).flatten()
@@ -527,19 +592,27 @@ def _plan_training_routes(
         if world_size > 1:
             dst = idx.view_as(ids) // local_experts
             peers = torch.arange(world_size, device=device)[:, None, None]
-            hit = (peers == dst[None, :, :]).any(dim=2)
-            sends = hit.sum(dim=1, dtype=torch.int32)
+            matches = peers == dst[None, :, :]
+            hit = matches.any(dim=2)
+            if len(ends) == 2:
+                # A token is sent once per peer, even when it hits experts
+                # in both groups. The later group reuses the earlier row.
+                early = (matches & ((ids % local_experts) < ends[0])).any(dim=2)
+                hit = torch.stack((early, hit & ~early), dim=1)
+            else:
+                hit = hit[:, None, :]
+            split_counts[:, : len(ends)] = hit.sum(dim=2, dtype=torch.int32)
     invalid_msg = "topk_ids must contain distinct valid expert IDs per token or -1"
     if world_size == 1:
         counts = torch.cat((histogram, status.view(1))).tolist()
         if counts[-1] & invalid_route_bit:
             raise ValueError(invalid_msg)
-        return counts[:-1], [], [], empty
+        return counts[:-1], empty, None
 
     exchange = torch.cat(
         (
             histogram.view(world_size, local_experts),
-            sends[:, None],
+            split_counts,
             status.expand(world_size, 1),
         ),
         dim=1,
@@ -547,28 +620,41 @@ def _plan_training_routes(
     incoming = torch.empty_like(exchange)
     dist.all_to_all_single(incoming, exchange, group=ep_group)
     # One small host transfer supplies the exact allocation and all split sizes.
-    host = torch.cat((incoming, sends[:, None]), dim=1).tolist()
-    if any(row[-2] & invalid_route_bit for row in host):
+    host = torch.cat((incoming, split_counts), dim=1).tolist()
+    flag_col = local_experts + split_counts.size(1)
+    if any(row[flag_col] & invalid_route_bit for row in host):
         raise ValueError(invalid_msg)
-    if any(row[-2] != flags for row in host):
+    if any(row[flag_col] != flags for row in host):
         raise ValueError(
             "SM120 MXFP8 training requires identical gradient requests across EP ranks "
-            "and a uniform recompute_activations setting"
+            "and a uniform recompute_activations setting and dispatch plan"
         )
     if recompute:
-        return [], [], [], empty
+        return [], empty, None
     counts = [sum(col) for col in zip(*host, strict=True)][:local_experts]
-    send_splits = [row[-1] for row in host]
-    recv_splits = [row[-3] for row in host]
-    size = sum(send_splits)
+    plan = _DyPlan(
+        ends,
+        [row[flag_col + 1 : flag_col + 1 + len(ends)] for row in host],
+        [row[local_experts : local_experts + len(ends)] for row in host],
+    )
+    size = sum(map(sum, plan.send))
     if not size:
-        return counts, send_splits, recv_splits, empty
+        return counts, empty, plan
     pairs = (
         torch.nonzero_static(hit, size=size)
         if hasattr(torch, "nonzero_static")
         else torch.nonzero(hit)
     )
-    return counts, send_splits, recv_splits, pairs[:, 1].to(torch.int32).contiguous()
+    return counts, pairs[:, -1].to(torch.int32).contiguous(), plan
+
+
+def _slice_pair(
+    q: torch.Tensor | None, sf: torch.Tensor | None, width: int, begin: int, end: int
+) -> tuple[torch.Tensor, torch.Tensor] | None:
+    if q is None or sf is None:
+        return None
+    span = slice(begin * width, end * width)
+    return q[span], sf[span]
 
 
 def run_sm120_mxfp8_backward_saved_fc1(
@@ -576,8 +662,7 @@ def run_sm120_mxfp8_backward_saved_fc1(
     x_saved: torch.Tensor,
     topk_shape: tuple[int, int],
     u_send_tok_idx: torch.Tensor,
-    u_send_splits: list[int],
-    u_recv_splits: list[int],
+    plan: _DyPlan | None,
     topk_weights_dtype: torch.dtype,
     w13: torch.Tensor,
     w2: torch.Tensor,
@@ -804,11 +889,13 @@ def run_sm120_mxfp8_backward_saved_fc1(
         return dx, dtopk, dw13, dw2
 
     # ------------------------------------------------------------------
-    # Multi-Rank EP > 1 Path (4 GEMMs + Dual-Hidden X & Combine Pipeline):
-    #   Phase 1: BF16 dY Dispatch A2A (half payload!) || Weight Prep + X Gather
-    #   Phase 2: Background BF16 X A2A || gather_dy + FC2 dAct + SwiGLU + FC1 dX + CSR
-    #   Phase 3: Background Combine dX A2A || dW2 + gather_x_col + dW13
+    # EP backward uses four logical GEMMs. For large batches split dAct
+    # and dX by expert so they can start before all remote dY rows arrive.
+    # X and the return reductions stay peer-major and overlap the GEMMs.
     # ------------------------------------------------------------------
+    assert plan is not None
+    u_send_splits = [sum(row) for row in plan.send]
+    u_recv_splits = [sum(row) for row in plan.recv]
     u_send = sum(u_send_splits)
     u_recv = sum(u_recv_splits)
 
@@ -826,22 +913,15 @@ def run_sm120_mxfp8_backward_saved_fc1(
         u_send_tok_idx.record_stream(comm_stream)
         recv_u_tok_id.record_stream(comm_stream)
         dist.all_to_all_single(
-            recv_dy_u,
-            send_dy_u,
-            output_split_sizes=u_recv_splits,
-            input_split_sizes=u_send_splits,
-            group=ep_group,
-        )
-        dist.all_to_all_single(
             recv_u_tok_id,
             u_send_tok_idx,
             output_split_sizes=u_recv_splits,
             input_split_sizes=u_send_splits,
             group=ep_group,
         )
+        ready_events = _dispatch_dy(recv_dy_u, send_dy_u, plan, ep_group)
 
-    # Concurrently prepare transposed MXFP8 weights (2 weight quants, no w13_row!)
-    # and pre-gather BF16 X + tile schedule while dY A2A is in flight!
+    # Prepare transposed weights and X while dY is in flight.
     _prepare_backward_weights(
         w13, w2, scratch, need_dx=need_dx, need_fc1_recompute=False
     )
@@ -864,11 +944,8 @@ def run_sm120_mxfp8_backward_saved_fc1(
         send_x_u = _gather_bf16_rows(x_bf16, u_send_tok_idx, u_send, hidden)
         recv_x_u = torch.empty((u_recv, hidden), dtype=torch.bfloat16, device=device)
 
-    # Phase 2: dY arrives -> immediately launch background BF16 X A2A on comm_stream
-    # while compute_stream runs gather_dy + FC2 dAct + SwiGLU bwd + FC1 dX + CSR dX!
-    compute_stream.wait_stream(comm_stream)
+    # Enqueue X behind dY without stalling the first wave of computation.
     del send_dy_u
-
     x_recv_done_event: torch.cuda.Event | None = None
     if need_dw13:
         assert send_x_u is not None and recv_x_u is not None
@@ -886,102 +963,128 @@ def run_sm120_mxfp8_backward_saved_fc1(
             x_recv_done_event = comm_stream.record_event()
         del send_x_u
 
-    m_pad_row_key = None
-    gw_col_q = None
-    gw_col_sf = None
-    act_col_q = None
-    act_col_sf = None
-    dgu_col_q = None
-    dgu_col_sf = None
+    # A wave boundary is always an expert boundary. It cannot split a
+    # 32-token quantization block, or change a dW reduction order.
+    tile_ends = list(
+        itertools.accumulate(((n + 127) // 128 for n in expert_counts_list), initial=0)
+    )
+    d_pad = round_up(hidden, 128)
+    i_pad = round_up(intermediate, 128)
+    gu_pad = round_up(2 * intermediate, 128)
+    m_pad_row_key = torch.empty(max_tiles * 128, dtype=torch.int32, device=device)
+    gw_col_q, gw_col_sf = _column_pair(max_tiles, d_pad, device, need_dw2)
+    act_col_q, act_col_sf = _column_pair(max_tiles, i_pad, device, need_dw2)
+    dgu_col_q, dgu_col_sf = _column_pair(max_tiles, gu_pad, device, need_dw13)
+    dx_pad = (
+        torch.empty((max_tiles * 128, d_pad), device=device, dtype=torch.bfloat16)
+        if need_dx
+        else None
+    )
+    dtopk_u = (
+        torch.zeros((u_recv, top_k), dtype=torch.float32, device=device)
+        if need_dtopk
+        else None
+    )
     dx_u_partial: torch.Tensor | None = None
-    dtopk_u: torch.Tensor | None = None
 
     if max_tiles > 0:
         pt_to_urecv = torch.empty(
             (world_size, max_tokens_per_rank), dtype=torch.int32, device=device
         )
-        if u_recv > 0:
-            max_peer_u = max(u_recv_splits)
-            _build_pt_to_urecv_kernel[(world_size, triton.cdiv(max_peer_u, 256))](
-                u_recv_peer_offs,
-                recv_u_tok_id,
-                pt_to_urecv,
-                max_tokens_per_rank,
-                BLOCK=256,
-                num_warps=4,
-            )
+        # Token IDs precede the first dY wave.
+        compute_stream.wait_event(ready_events[0])
+        _build_pt_to_urecv_kernel[(world_size, triton.cdiv(max(u_recv_splits), 256))](
+            u_recv_peer_offs,
+            recv_u_tok_id,
+            pt_to_urecv,
+            max_tokens_per_rank,
+            BLOCK=256,
+            num_warps=4,
+        )
+        del recv_u_tok_id
 
-        m_pad_row_key, g_row_q, g_row_sf, gw_col_q, gw_col_sf = (
-            fused_gather_dy_quant_pool_bf16(
+        # All waves write disjoint ranges of the same final dW buffers.
+        end = 0
+        for i, (limit, ready) in enumerate(zip(plan.ends, ready_events, strict=True)):
+            begin, end = end, tile_ends[limit]
+            if begin == end:
+                continue
+            if i:
+                compute_stream.wait_event(ready)
+            tiles = end - begin
+            rows = slice(begin * 128, end * 128)
+            starts = tile_pool_start[begin:end]
+            valid_m = tile_valid_m[begin:end]
+            experts = tile_exp[begin:end]
+
+            _, g_row_q, g_row_sf, _, _ = fused_gather_dy_quant_pool_bf16(
                 recv_dy_u,
                 pool_src_meta,
                 pool_topk_w,
                 pt_to_urecv,
-                tile_pool_start,
-                tile_valid_m,
+                starts,
+                valid_m,
                 num_src_rows=u_recv,
                 max_tokens_per_rank=max_tokens_per_rank,
-                max_tiles=max_tiles,
+                max_tiles=tiles,
                 hidden=hidden,
                 need_gw_col=need_dw2,
+                out_key=m_pad_row_key[rows],
+                out_gw=_slice_pair(gw_col_q, gw_col_sf, d_pad, begin, end),
             )
-        )
-        del recv_dy_u, recv_u_tok_id, pt_to_urecv
-
-        # GEMM 1: FC2 dAct = G_row @ W2
-        d_tilde = grouped_mxfp8_nt_gemm_tiled(
-            g_row_q,
-            g_row_sf,
-            scratch.w2_col_q,
-            scratch.w2_col_sf,
-            tile_exp,
-            num_active_tiles,
-            max_tiles=max_tiles,
-        )
-        del g_row_q, g_row_sf
-
-        # SwiGLU bwd from saved bf16x2 (gate, up) + dual-axis MXFP8
-        (
-            dtopk_u,
-            dgu_row_q,
-            dgu_row_sf,
-            act_col_q,
-            act_col_sf,
-            dgu_col_q,
-            dgu_col_sf,
-        ) = fused_swiglu_bwd_packed_dual_quant_tiled(
-            gate_up_packed,
-            d_tilde,
-            pool_topk_w,
-            pool_src_meta,
-            m_pad_row_key,
-            tile_pool_start,
-            tile_valid_m,
-            num_dtopk_rows=u_recv,
-            top_k=top_k,
-            max_tiles=max_tiles,
-            intermediate=intermediate,
-            gate_up_clamp=gate_up_clamp,
-            need_dtopk=need_dtopk,
-            need_dx=need_dx,
-            need_dw2=need_dw2,
-            need_dw13=need_dw13,
-        )
-        del d_tilde
-
-        # GEMM 2: FC1 dX = DGU_row @ W13 + owner-rank CSR reduction
-        if need_dx:
-            assert dgu_row_q is not None and dgu_row_sf is not None
-            dx_pad = grouped_mxfp8_nt_gemm_tiled(
-                dgu_row_q,
-                dgu_row_sf,
-                scratch.w13_col_q,
-                scratch.w13_col_sf,
-                tile_exp,
-                num_active_tiles,
-                max_tiles=max_tiles,
+            d_tilde = grouped_mxfp8_nt_gemm_tiled(
+                g_row_q,
+                g_row_sf,
+                scratch.w2_col_q,
+                scratch.w2_col_sf,
+                experts,
+                None,
+                max_tiles=tiles,
             )
-            del dgu_row_q, dgu_row_sf
+            del g_row_q, g_row_sf
+            _, dgu_row_q, dgu_row_sf, _, _, _, _ = (
+                fused_swiglu_bwd_packed_dual_quant_tiled(
+                    gate_up_packed,
+                    d_tilde,
+                    pool_topk_w,
+                    pool_src_meta,
+                    m_pad_row_key[rows],
+                    starts,
+                    valid_m,
+                    num_dtopk_rows=u_recv,
+                    top_k=top_k,
+                    max_tiles=tiles,
+                    intermediate=intermediate,
+                    gate_up_clamp=gate_up_clamp,
+                    need_dtopk=need_dtopk,
+                    need_dx=need_dx,
+                    need_dw2=need_dw2,
+                    need_dw13=need_dw13,
+                    out_dtopk=dtopk_u,
+                    out_act=_slice_pair(act_col_q, act_col_sf, i_pad, begin, end),
+                    out_dgu=_slice_pair(dgu_col_q, dgu_col_sf, gu_pad, begin, end),
+                )
+            )
+            del d_tilde
+            if need_dx:
+                assert (
+                    dgu_row_q is not None
+                    and dgu_row_sf is not None
+                    and dx_pad is not None
+                )
+                grouped_mxfp8_nt_gemm_tiled(
+                    dgu_row_q,
+                    dgu_row_sf,
+                    scratch.w13_col_q,
+                    scratch.w13_col_sf,
+                    experts,
+                    None,
+                    max_tiles=tiles,
+                    out=dx_pad[rows],
+                )
+                del dgu_row_q, dgu_row_sf
+        del recv_dy_u, pt_to_urecv
+        if dx_pad is not None:
             dx_u_partial = _csr_reduce_sentinel_rows_bf16(
                 dx_pad, m_pad_row_key, u_recv, hidden
             )
@@ -992,8 +1095,6 @@ def run_sm120_mxfp8_backward_saved_fc1(
             dx_u_partial = torch.zeros(
                 (u_recv, hidden), dtype=torch.bfloat16, device=device
             )
-        if need_dtopk:
-            dtopk_u = torch.zeros((u_recv, top_k), dtype=torch.float32, device=device)
 
     # Phase 3: Launch Combine BF16 dX (+ dtopk) A2A on comm_stream
     # OVERLAPPED with GEMM 3 (dW2) + gather_x_col_quant + GEMM 4 (dW13) on compute_stream!
@@ -1091,7 +1192,7 @@ def run_sm120_mxfp8_backward_saved_fc1(
             del gw_col_q, gw_col_sf, act_col_q, act_col_sf
             dw2 = dw2_bf16 if w2.dtype == torch.bfloat16 else dw2_bf16.to(w2.dtype)
 
-    # GEMM 4: Join X A2A event (already completed during Phase 2!), col-quant X, and run dW13!
+    # Only dW13 needs the original BF16 X.
     dw13 = None
     if need_dw13:
         assert x_recv_done_event is not None and recv_x_u is not None
@@ -1883,15 +1984,23 @@ class Sm120Mxfp8MegaMoEAutogradFn(torch.autograd.Function):
         ctx.topk_weights_dtype = topk_weights.dtype
         ctx.max_tokens_per_rank = capacity
 
-        expert_counts_list, send_splits, recv_splits, send_idx = _plan_training_routes(
+        expert_counts_list, send_idx, plan = _plan_training_routes(
             topk_ids,
             w13.shape[0],
             world_size,
             ep_group,
             ctx.needs_input_grad,
             recompute_activations,
+            _dy_expert_ends(
+                world_size,
+                w13.shape[0],
+                capacity,
+                topk_ids.shape[1],
+                logical_intermediate,
+            ),
         )
         if not recompute_activations:
+            ctx.dy_plan = plan
             (
                 out_view,
                 gu_view,
@@ -1908,8 +2017,6 @@ class Sm120Mxfp8MegaMoEAutogradFn(torch.autograd.Function):
             gu_saved = gu_view
             total_pool_rows = gu_saved.shape[0]
             ctx.topk_shape = tuple(topk_ids.shape)
-            ctx.u_send_splits = send_splits
-            ctx.u_recv_splits = recv_splits
             tw_saved = tw_view[:total_pool_rows].clone()
             meta_saved = meta_view[:total_pool_rows].clone()
 
@@ -1979,8 +2086,7 @@ class Sm120Mxfp8MegaMoEAutogradFn(torch.autograd.Function):
                 x_saved,
                 ctx.topk_shape,
                 send_idx,
-                ctx.u_send_splits,
-                ctx.u_recv_splits,
+                ctx.dy_plan,
                 ctx.topk_weights_dtype,
                 w13,
                 w2,
