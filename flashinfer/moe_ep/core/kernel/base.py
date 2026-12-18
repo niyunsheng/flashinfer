@@ -328,6 +328,45 @@ class MegaKernelBackend(ABC):
         """Transform canonical weights into the layout this kernel expects."""
         return weights
 
+    def retains_master_weights(self, weights: "MoEWeightPack") -> bool:
+        """Whether the layer should retain unquantized master weights for autograd/training."""
+        return False
+
+    def refresh_transformed_weights_inplace(
+        self,
+        weights: "MoEWeightPack",
+        transformed_weights: Any,
+        fleet_params: "FleetParams",
+    ) -> Any:
+        """Re-quantize updated master weights into ``transformed_weights`` in-place."""
+        return transformed_weights
+
+    def should_run_autograd(
+        self,
+        t: "MoEEpTensors",
+        master_weights: "MoEWeightPack | None",
+        *,
+        quantize_input: bool,
+        return_workspace_view: bool,
+        direct_output: bool,
+        eplb_routing: "EplbRouting | None",
+    ) -> bool:
+        """Whether ``forward`` should dispatch through this backend's autograd function."""
+        return False
+
+    def forward_autograd(
+        self,
+        t: "MoEEpTensors",
+        workspace: Any,
+        transformed_weights: Any,
+        master_weights: "MoEWeightPack | None",
+        fleet_params: "FleetParams",
+    ) -> "torch.Tensor":
+        """Execute differentiable forward + backward hook."""
+        raise NotImplementedError(
+            f"{type(self).__name__} does not support autograd training"
+        )
+
     def prepare_workspace(
         self,
         bootstrap: "BootstrapConfig",

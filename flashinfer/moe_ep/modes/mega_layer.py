@@ -104,12 +104,9 @@ class MoEEpMegaWorkspace:
 class MoEEpMegaLayer(nn.Module):
     """Fused EP mega kernel — no separate dispatch/combine transport.
 
-    Memory invariant: the source ``MoEWeightPack`` is released as soon as the
-    kernel's transformed weights exist — the transformed tensors own the
-    memory. Retaining the pack would hold a per-layer dequant copy (multiple
-    GB at large-model geometry) across every MoE layer and OOM at model load.
-    When ``backend.transformed_weights`` is supplied, the source pack is never
-    stored at all.
+    The source ``MoEWeightPack`` is released after preprocessing. Training
+    backends may retain the master tensors as module attributes. When
+    ``backend.transformed_weights`` is supplied, the source pack is never stored.
 
     CUDA graphs: call :meth:`warmup` on ALL EP ranks first, then capture
     ``forward``. Under capture the output tensor returned at capture time is
@@ -165,6 +162,14 @@ class MoEEpMegaLayer(nn.Module):
         self._weights: Optional[MoEWeightPack] = (
             weights if backend.transformed_weights is None else None
         )
+        self._master_weight_sig: tuple[int, ...] | None = None
+        self._has_master_weights = (
+            self._weights is not None
+            and self._kernel.retains_master_weights(self._weights)
+        )
+        if self._has_master_weights:
+            self.w13 = weights.w13
+            self.w2 = weights.w2
         self._transformed: Optional[Any] = None
         self._default_workspace_handle: MoEEpMegaWorkspace | None = None
         # Strong tracking is intentional: workspace create/destroy is an EP
@@ -202,16 +207,45 @@ class MoEEpMegaLayer(nn.Module):
             return None
         return self._kernel.batch_invariant_fingerprint(self._fleet_params)
 
+    @property
+    def _master_weights(self) -> MoEWeightPack | None:
+        # load_state_dict(assign=True) and sharding can replace Parameters.
+        # Retaining the initial pack would keep using the previous objects.
+        if not self._has_master_weights:
+            return None
+        return MoEWeightPack(w13=self.w13, w2=self.w2)
+
+    @staticmethod
+    def _weight_version_signature(weights: MoEWeightPack) -> tuple[int, ...]:
+        return (
+            id(weights.w13),
+            weights.w13.data_ptr(),
+            weights.w13._version,
+            id(weights.w2),
+            weights.w2.data_ptr(),
+            weights.w2._version,
+        )
+
+    def mark_weights_dirty(self) -> None:
+        """Notify autograd and both quantization caches of an external write.
+
+        Use this after updating master weights through a raw pointer or another
+        path that bypasses PyTorch's in-place version tracking.
+        """
+        if self._has_master_weights:
+            torch.autograd.graph.increment_version((self.w13, self.w2))
+
     def _preprocess_weights(self) -> None:
         if self._transformed is not None:
             return
-        assert self._weights is not None, (
+        source = self._master_weights if self._has_master_weights else self._weights
+        assert source is not None, (
             "source weight pack was released but no transformed weights exist"
         )
-        self._transformed = self._kernel.preprocess_weights(
-            self._weights, self._fleet_params
-        )
+        self._transformed = self._kernel.preprocess_weights(source, self._fleet_params)
         self._preprocessing_count += 1
+        if self._has_master_weights:
+            self._master_weight_sig = self._weight_version_signature(source)
         self._weights = None
 
     def _ensure_workspace(self) -> Any:
@@ -583,6 +617,16 @@ class MoEEpMegaLayer(nn.Module):
                 )
             self._preprocess_weights()
         assert self._transformed is not None
+        master_weights = self._master_weights
+        if master_weights is not None:
+            cur_sig = self._weight_version_signature(master_weights)
+            if cur_sig != self._master_weight_sig:
+                self._transformed = self._kernel.refresh_transformed_weights_inplace(
+                    master_weights,
+                    self._transformed,
+                    self._fleet_params,
+                )
+                self._master_weight_sig = cur_sig
         return self._transformed
 
     def warmup(
@@ -592,7 +636,10 @@ class MoEEpMegaLayer(nn.Module):
         workspace: MoEEpMegaWorkspace | None = None,
         eplb_routing: EplbRouting | None = None,
     ) -> None:
-        """Run one full eager forward so ``forward`` becomes graph-capturable.
+        """Warm the current training or inference path with one eager forward.
+
+        Use ``torch.no_grad()`` to warm the inference graph for capture when
+        the layer has trainable parameters.
 
         Completes lazy allocation, compilation, automatic cache selection and
         any search enabled by the current v2 context, then executes a forward
@@ -658,17 +705,25 @@ class MoEEpMegaLayer(nn.Module):
         if self._kernel.supports_unfinalized_output and eplb_routing is None:
             self.forward_unfinalized(t, workspace=workspace)
         else:
-            # Output-view-capable backends capture their internal graph against a
-            # stable workspace address. Warming that path is what makes a later
-            # outer CUDA Graph capture safe.
+            # Training needs an owned output and may compile a separate graph
+            # that saves activations. Warm only the path the caller will use.
+            use_view = (
+                self.supports_output_view
+                and t.output is None
+                and getattr(self._megakernel_config, "knobs", None) != "auto"
+                and not _kernel.should_run_autograd(
+                    t,
+                    self._master_weights,
+                    quantize_input=self._resolve_quantize_input(t),
+                    return_workspace_view=False,
+                    direct_output=False,
+                    eplb_routing=eplb_routing,
+                )
+            )
             self.forward(
                 t,
                 workspace=workspace,
-                return_workspace_view=(
-                    self.supports_output_view
-                    and t.output is None
-                    and getattr(self._megakernel_config, "knobs", None) != "auto"
-                ),
+                return_workspace_view=use_view,
                 eplb_routing=eplb_routing,
             )
         torch.cuda.synchronize()
@@ -1117,6 +1172,25 @@ class MoEEpMegaLayer(nn.Module):
             eplb_routing=eplb_routing,
             output_mode="view" if return_workspace_view else "copy",
         )
+        master_weights = self._master_weights
+        if kernel.should_run_autograd(
+            t,
+            master_weights,
+            quantize_input=quantize_input,
+            return_workspace_view=return_workspace_view,
+            direct_output=direct_output,
+            eplb_routing=eplb_routing,
+        ):
+            self._staged_kernel = kernel
+            self._staged_workspace = backend_workspace
+            self._staged_transformed = transformed_weights
+            return kernel.forward_autograd(
+                t,
+                backend_workspace,
+                transformed_weights,
+                master_weights,
+                fleet_params,
+            )
         output = t.output
         if output is None and not return_workspace_view:
             # Owned-output allocation must stay ahead of the staging round

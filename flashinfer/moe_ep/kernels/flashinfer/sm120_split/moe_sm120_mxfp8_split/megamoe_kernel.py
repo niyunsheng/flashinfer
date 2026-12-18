@@ -10,7 +10,7 @@ sizes are codegen-time quantities.
 Shared / local workspace split:
 
   SHARED  : src_token_topk_idx, expert_recv_count, expert_recv_count_sum,
-            nvlink_barrier_signal
+            nvlink_barrier_signal, nvlink_barrier_counter
   LOCAL   : expert_send_count, grid_sync_counter, l1_token_buffer,
             l1_sf_buffer, l1_topk_weights_buffer, l1_arrival_count,
             token_src_metadata, fc1_output, fc1_output_sf,
@@ -73,9 +73,8 @@ _DispatchWarpCount = 4
 # token-back; one i64 = {src_rank, src_token, src_topk} (see TokenSrcMetadata).
 _TokenMetadataBytes = TokenSrcMetadata.nbytes
 
-# NVLink signal slots used by the DeepGEMM-style phase/sign barrier.
-# A separate local counter selects phase/sign; the signal slots are not reset
-# by tail cleanup.
+# Each rank advances its own counters. They must have the same lifetime as
+# the signal slots, including when saved-FC1 and inference graphs alternate.
 # Dispatch and the graph-ordered K2 finalizer each own an independent pair of
 # phase/sign slots.  Keep the finalizer pair on a separate 128-byte region:
 # peer stores to different words in one coherence line can otherwise race a
@@ -247,6 +246,7 @@ class Sm120MegaMoEMxfp8SwapABKernel(Sm120SwapABSwigluMxfp8Fc12Kernel):
         dispatch_warp_count: int = 4,
         jit_config: Optional[Sm120JitConfig] = None,
         ready_queue_done_sentinels: int = 256,
+        save_fc1_gate_up: bool = False,
     ) -> None:
         if comm_backend not in ("p2p_direct", "nvshmem_ibgda"):
             raise ValueError(
@@ -353,6 +353,7 @@ class Sm120MegaMoEMxfp8SwapABKernel(Sm120SwapABSwigluMxfp8Fc12Kernel):
             epi_flag_batch=epi_flag_batch,
             green_trace_role=green_trace_role,
             jit_config=jit_config,
+            save_fc1_gate_up=save_fc1_gate_up,
         )
 
         self.split_role = split_role
@@ -1063,12 +1064,6 @@ class Sm120MegaMoEMxfp8SwapABKernel(Sm120SwapABSwigluMxfp8Fc12Kernel):
                 16,
             ),
             _RegionSpec(
-                "nvlink_barrier_counter",
-                cutlass.Int32,
-                (_NvlinkCounterCount,),
-                16,
-            ),
-            _RegionSpec(
                 "fc1_output",
                 cutlass.Float8E4M3FN,
                 (pool_token_capacity, intermediate_downproj),
@@ -1224,12 +1219,28 @@ class Sm120MegaMoEMxfp8SwapABKernel(Sm120SwapABSwigluMxfp8Fc12Kernel):
                     ),
                 ]
             )
+        if self.save_fc1_gate_up:
+            specs.extend(
+                [
+                    _RegionSpec(
+                        "fc1_expert_counts_save",
+                        cutlass.Int32,
+                        (num_experts_per_rank,),
+                        16,
+                    ),
+                    _RegionSpec(
+                        # The graph captures this descriptor, not the per-forward allocation.
+                        "fc1_gate_up_save",
+                        cutlass.Int64,
+                        (2,),
+                        16,
+                    ),
+                ]
+            )
         return specs
 
     def _build_shared_region_specs(self) -> List[_RegionSpec]:
-        """Shared (peer-mapped) regions -- every entry is reached from
-        some ``peer_rank_ptr_mapper.map(local_ptr, peer_rank, byte_off)``
-        call site inside ``src/dispatch_kernel.py``:
+        """Per-bucket regions shared by all plans. Peers access the following:
 
           * ``src_token_topk_idx`` -- ``_dispatch_prep`` round 3
           * ``expert_recv_count`` / ``expert_recv_count_sum``
@@ -1281,6 +1292,16 @@ class Sm120MegaMoEMxfp8SwapABKernel(Sm120SwapABSwigluMxfp8Fc12Kernel):
                     16,
                 )
             )
+        # Keep local atomics off the cache line written by peers. A separate
+        # counter per plan would allow stale signals to satisfy a new barrier.
+        specs.append(
+            _RegionSpec(
+                "nvlink_barrier_counter",
+                cutlass.Int32,
+                (_NvlinkCounterCount,),
+                128,
+            )
+        )
         return specs
 
     # =========================================================================
@@ -1546,9 +1567,6 @@ class Sm120MegaMoEMxfp8SwapABKernel(Sm120SwapABSwigluMxfp8Fc12Kernel):
             (1,),
             4,
         )
-        nvlink_barrier_counter = self._view_local(
-            local_workspace, "nvlink_barrier_counter",
-        )
         fc1_output = self._view_local(local_workspace, "fc1_output")
         fc1_output_sf = self._view_local(local_workspace, "fc1_output_sf")
         fc1_done_counter = self._view_local(
@@ -1586,6 +1604,9 @@ class Sm120MegaMoEMxfp8SwapABKernel(Sm120SwapABSwigluMxfp8Fc12Kernel):
         )
         nvlink_barrier_signal = self._view_shared(
             shared_workspace, "nvlink_barrier_signal",
+        )
+        nvlink_barrier_counter = self._view_shared(
+            shared_workspace, "nvlink_barrier_counter",
         )
 
         # i32 stride=(2,) view onto the i64 ``expert_recv_count_sum``
@@ -1726,6 +1747,15 @@ class Sm120MegaMoEMxfp8SwapABKernel(Sm120SwapABSwigluMxfp8Fc12Kernel):
         else:
             fc2_output_target = combine_output
 
+        if cutlass.const_expr(self.save_fc1_gate_up):
+            fc1_expert_counts_save = self._view_local(
+                local_workspace, "fc1_expert_counts_save"
+            )
+            fc1_gate_up_save = self._view_local(local_workspace, "fc1_gate_up_save")
+        else:
+            fc1_expert_counts_save = None
+            fc1_gate_up_save = None
+
         Sm120SwapABSwigluMxfp8Fc12Kernel.__call__(self,
                 activation=l1_token_buffer_mxfp8,
                 fc1_weight=fc1_weight,
@@ -1753,6 +1783,8 @@ class Sm120MegaMoEMxfp8SwapABKernel(Sm120SwapABSwigluMxfp8Fc12Kernel):
                 k2_ready_queue_desc=k2_ready_queue_desc,
                 k2_ready_queue_ready=k2_ready_queue_ready,
                 k2_ready_queue_state=k2_ready_queue_state,
+                fc1_gate_up_save=fc1_gate_up_save,
+                fc1_expert_counts_save=fc1_expert_counts_save,
             )
 
     # =========================================================================

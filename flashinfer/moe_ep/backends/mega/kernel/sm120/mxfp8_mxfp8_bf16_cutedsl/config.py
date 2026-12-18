@@ -17,6 +17,15 @@ class Sm120_Mxfp8_Mxfp8_Bf16_Cutedsl_MegaMoeConfig:
     with ``MegaConfig.preprocess_weights=True`` (default) to quantize on the
     fly, or pass pre-quantized MXFP8 ``PrequantizedMoEWeights`` with plain E8M0
     scales to skip re-quantization.
+
+    Training support:
+    Set ``trainable=True`` or pass expert weights with ``requires_grad=True``
+    to retain the master tensors and refresh MXFP8 weights after optimizer
+    steps. Pass ``nn.Parameter`` to register trainable weights with the layer.
+    Frozen Parameters stay registered so that a later unfreeze or checkpoint
+    load works. Create training weights outside ``torch.inference_mode()``.
+    Use ``trainable=True`` on every EP rank for coordinated gradient checks
+    when some ranks might have no differentiable inputs.
     """
 
     intermediate_size: int
@@ -33,3 +42,5 @@ class Sm120_Mxfp8_Mxfp8_Bf16_Cutedsl_MegaMoeConfig:
         "epi_warps", "standalone_warps", "reuse_dispatch_warps"
     ] = "epi_warps"
     knobs: dict | None = None
+    trainable: bool = False
+    recompute_activations: bool = False

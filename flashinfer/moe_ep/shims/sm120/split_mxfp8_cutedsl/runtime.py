@@ -168,12 +168,10 @@ def select_xnuma_options(
     ``(chunks, owner_combine)``.
 
     * ``chunks``: chunked dispatch (records first with their own commit, then
-      the routed rows in expert-ordered chunks); vendored default
-      ``heuristic.select_xnuma_chunks`` (EP8 128..256 tokens per rank;
-      larger buckets keep the span dispatch, see
-      ``heuristic.XNUMA_CHUNKS_MAX_TOKENS``),
+      the routed rows in expert-ordered chunks). The default follows
+      ``heuristic.select_xnuma_chunks`` for qualified shapes.
       ``MEGAMOE_XNUMA_CHUNKS=N`` overrides (0 = off). Needs the token-strided
-      K1 pull and ``hidden % 1024 == 0``; otherwise the span dispatch is kept.
+      K1 pull and ``hidden % 128 == 0``; otherwise the span dispatch is kept.
     * ``owner_combine``: forwarder-side owner combine (one BF16 partial per
       (token, cross-NUMA owner); owner-grouped BF16 output, the same contract
       as ``rank_local_combine``); vendored default
@@ -198,6 +196,19 @@ def select_xnuma_options(
         chunks = min(chunks, max_chunks(n_cross, experts)) if chunks > 0 else 0
     else:
         chunks = select_xnuma_chunks(bucket, config.world_size, n_cross, experts)
+    # With few experts, EP8 rank-local combine and paced chunked dispatch
+    # can return inconsistent partials on replay. Use span dispatch here.
+    if (
+        config.world_size == 8
+        and spec.kernel.rank_local_combine
+        and experts <= 4
+        and bucket >= 512
+    ):
+        if forced and chunks:
+            raise ValueError(
+                "chunked EP8 rank-local combine requires more than four local experts at 512+ tokens"
+            )
+        chunks = 0
     if chunks and (
         bundle.k1.token_comm.dispatch_pull_mode != "token_strided"
         or config.hidden % 128 != 0
@@ -350,7 +361,7 @@ class MegaMoESm120W8A8Config:
             raise ValueError(
                 "hidden and post-SwiGLU intermediate must be multiples of 32"
             )
-        if self.num_topk <= 0 or self.num_topk > self.num_total_experts:
+        if self.num_topk <= 0 or self.num_topk > min(32, self.num_total_experts):
             raise ValueError("invalid top-k")
         if self.max_tokens_per_rank <= 0:
             raise ValueError("max_tokens_per_rank must be positive")
@@ -435,11 +446,13 @@ class MegaMoESm120W8A8Workspace:
     _xnuma_epoch: Any = None
     _xnuma_options: dict[int, tuple[int, bool]] = field(default_factory=dict)
     _xnuma_rflags: dict[int, bool] = field(default_factory=dict)
+    _xnuma_transports: dict[int, Any] = field(default_factory=dict)
     _capture_streams: Any = None
-    _storages: dict[int, _ExecutionStorage] = field(default_factory=dict)
-    _execution_plans: dict[int, tuple[Any, Any]] = field(default_factory=dict)
-    _compiled_k12: dict[int, tuple[Any, Any]] = field(default_factory=dict)
-    _executions: dict[int, _ExecutionBuffers] = field(default_factory=dict)
+    _storages: dict[Any, _ExecutionStorage] = field(default_factory=dict)
+    _execution_plans: dict[Any, tuple[Any, Any]] = field(default_factory=dict)
+    _compiled_k12: dict[Any, tuple[Any, Any]] = field(default_factory=dict)
+    _executions: dict[Any, _ExecutionBuffers] = field(default_factory=dict)
+    _backward_scratch: dict[tuple[int, ...], Any] = field(default_factory=dict)
     _compile_bucket: int = 0
     _frontends: dict[tuple[int, ...], "MegaMoESm120W8A8Frontend"] = field(
         default_factory=dict
@@ -464,10 +477,12 @@ class MegaMoESm120W8A8Workspace:
         for frontend in self._frontends.values():
             frontend.release()
         self._frontends.clear()
+        self._backward_scratch.clear()
         self._executions.clear()
         self._compiled_k12.clear()
         self._execution_plans.clear()
         self._storages.clear()
+        self._xnuma_transports.clear()
         self._symmetric_buffers.clear()
         self._sym_roots.clear()
         # Suballocations share one arena. Closing the session deregisters it
@@ -505,11 +520,9 @@ class MegaMoESm120W8A8Frontend:
         "dispatch_rank_cache_debug",
     )
 
-    # ``nvlink_barrier_counter`` is deliberately not reset by graph replay.
-    # It carries the phase/sign paired with the persistent two-slot
-    # ``nvlink_barrier_signal`` allocation. Resetting only the counter can make
-    # a later replay observe a stale target value and leave the rank barrier
-    # before every peer has entered the current invocation.
+    # Both barrier counters and signals live in the bucket's shared workspace.
+    # A saved-FC1 graph and a no-grad graph have separate local scratch but
+    # must advance the same generations, including during CUDA graph replay.
 
     def __init__(
         self,
@@ -517,13 +530,14 @@ class MegaMoESm120W8A8Frontend:
         *,
         compile_bucket: int,
         control_group: Any = None,
+        save_fc1_gate_up: bool = False,
     ) -> None:
         self.workspace = workspace
         self.config = workspace.config
         self.compile_bucket = compile_bucket
         self.control_group = control_group
+        self.save_fc1_gate_up = bool(save_fc1_gate_up)
         self._compiled: _CompiledSplit | None = None
-        self._rank_combine_epoch = 0
         if compile_bucket not in (
             *DECODE_GRAPH_COMPILE_BUCKETS,
             self.config.max_tokens_per_rank,
@@ -688,6 +702,7 @@ class MegaMoESm120W8A8Frontend:
                 k1_active_clusters=actual_k1 * spec.kernel.k1_ctas_per_sm,
                 k2_active_clusters=actual_k2 * spec.kernel.k2_launch_factor,
                 ep_numa_split=p2p_split,
+                save_fc1_gate_up=self.save_fc1_gate_up,
             ),
         )
 
@@ -745,8 +760,12 @@ class MegaMoESm120W8A8Frontend:
             stream=stream,
         )
 
+    def _plan_key(self, bucket: int) -> tuple[int, int]:
+        return (bucket, 1 if self.save_fc1_gate_up else 0)
+
     def _ensure_plan(self, bucket: int) -> tuple[Any, Any]:
-        plan = self.workspace._execution_plans.get(bucket)
+        key = self._plan_key(bucket)
+        plan = self.workspace._execution_plans.get(key)
         if plan is not None:
             return plan
         from moe_sm120_mxfp8_split.api import build_split_kernels
@@ -826,7 +845,7 @@ class MegaMoESm120W8A8Frontend:
                     stride=_push_stride(self.config), peers=peers, peer_mask=mask
                 )
         plan = (spec, bundle)
-        self.workspace._execution_plans[bucket] = plan
+        self.workspace._execution_plans[key] = plan
         return plan
 
     def _create_xnuma(
@@ -886,28 +905,31 @@ class MegaMoESm120W8A8Frontend:
             workspace.topk_weights[:bucket],
         )
         k2_target = bundle.k2 if bundle.k2 is not None else bundle.k1
-        view = SimpleNamespace(
-            rank=cfg.rank,
-            _kernel_k2=k2_target,
-            kernel_config=spec.kernel,
-            my_activation=inputs[0],
-            my_activation_sf=inputs[1],
-            my_topk_idx=inputs[2],
-            my_topk_weights=inputs[3],
-            combine_output=combine_output,
-            rank_combine_ready=rank_combine_ready,
-        )
-        # The session zeroed the control region once at creation; signal and
-        # commit words are cumulative across buckets and must not be cleared.
-        transport = XnumaTransport(
-            view,
-            workspace._comm_session,
-            layout,
-            region=region,
-            epoch=workspace._xnuma_epoch,
-            input_regions=inputs,
-            zero_reserved=False,
-        )
+        transport = workspace._xnuma_transports.get(bucket)
+        if transport is None:
+            view = SimpleNamespace(
+                rank=cfg.rank,
+                _kernel_k2=k2_target,
+                kernel_config=spec.kernel,
+                my_activation=inputs[0],
+                my_activation_sf=inputs[1],
+                my_topk_idx=inputs[2],
+                my_topk_weights=inputs[3],
+                combine_output=combine_output,
+                rank_combine_ready=rank_combine_ready,
+            )
+            # The session zeroed the control region once at creation; signal and
+            # commit words are cumulative across buckets and must not be cleared.
+            transport = XnumaTransport(
+                view,
+                workspace._comm_session,
+                layout,
+                region=region,
+                epoch=workspace._xnuma_epoch,
+                input_regions=inputs,
+                zero_reserved=False,
+            )
+            workspace._xnuma_transports[bucket] = transport
         # Compile-time hooks; set before K1/K2 (or fused K12) are compiled for
         # this bucket (the K1 pull waits for chunk commits when chunked).
         bundle.k1.token_comm.xnuma = transport.k1_config()
@@ -928,13 +950,14 @@ class MegaMoESm120W8A8Frontend:
         return transport
 
     def _ensure_execution(self) -> _ExecutionBuffers:
-        execution = self.workspace._executions.get(self.compile_bucket)
+        key = self._plan_key(self.compile_bucket)
+        execution = self.workspace._executions.get(key)
         if execution is not None:
             return execution
         ensure_not_capturing("W8A8 shared execution-buffer allocation")
 
         spec, bundle = self._ensure_plan(self.compile_bucket)
-        storage = self.workspace._storages.get(self.compile_bucket)
+        storage = self.workspace._storages.get(key)
         if storage is None:
             local_workspace = torch.zeros(
                 (bundle.local_workspace_bytes,),
@@ -993,7 +1016,7 @@ class MegaMoESm120W8A8Frontend:
                 green_trace=green_trace,
                 xnuma=xnuma,
             )
-            self.workspace._storages[self.compile_bucket] = storage
+            self.workspace._storages[key] = storage
             if os.environ.get("FLASHINFER_MEGAMOE_LOG_COMPILE_SPEC") == "1":
                 # Logical buffer bytes include NCCL arena views; CUDA allocator
                 # counters alone do not account for the symmetric arena.
@@ -1031,7 +1054,7 @@ class MegaMoESm120W8A8Frontend:
             green_trace=storage.green_trace,
             xnuma=storage.xnuma,
         )
-        self.workspace._executions[self.compile_bucket] = execution
+        self.workspace._executions[key] = execution
         return execution
 
     def _ensure_compiled(self, inputs: MegaMoESm120W8A8Inputs) -> _CompiledSplit:
@@ -1160,13 +1183,14 @@ class MegaMoESm120W8A8Frontend:
             if is_fused
             else dict(runtime_k2, max_active_clusters=k2_launch_clusters)
         )
-        compiled_pair = self.workspace._compiled_k12.get(self.compile_bucket)
+        compile_key = self._plan_key(self.compile_bucket)
+        compiled_pair = self.workspace._compiled_k12.get(compile_key)
         if compiled_pair is None:
             compiled_pair = (
                 cute.compile(bundle.k1, **compile_k1),
                 None if is_fused else cute.compile(bundle.k2, **compile_k2),
             )
-            self.workspace._compiled_k12[self.compile_bucket] = compiled_pair
+            self.workspace._compiled_k12[compile_key] = compiled_pair
         compiled_k1, compiled_k2 = compiled_pair
         kernels_compiled = time.monotonic()
 
@@ -1315,9 +1339,7 @@ class MegaMoESm120W8A8Frontend:
             and os.environ.get("MEGAMOE_XNUMA_OVERLAP_SENDER", "1") != "0"
         )
         overlap_sender_kernel = (
-            xnuma.compiled_sender
-            if overlap_sender and xnuma is not None
-            else None
+            xnuma.compiled_sender if overlap_sender and xnuma is not None else None
         )
         has_split_sender = bool(
             overlap_sender
@@ -1501,10 +1523,9 @@ class MegaMoESm120W8A8Frontend:
                 )
             )
         if execution.rank_combine_ready is not None:
-            self._rank_combine_epoch += 1
-            fills.append(
-                (execution.rank_combine_ready[-1, 0], self._rank_combine_epoch)
-            )
+            # A captured fill would replay the same value forever. Advance the
+            # shared generation on device so stale peer flags cannot pass K3.
+            execution.rank_combine_ready[-1, 0].add_(1)
         # The graph finalizer owns peer-written expert_recv_count and its
         # published sum. It clears both between two rank barriers; clearing
         # either here can erase an early peer's next-epoch dispatch write.
@@ -1863,11 +1884,37 @@ def _frontend_graph_cache_key(
     transformed_weights: TransformedWeights,
     graph_output: torch.Tensor,
     compile_bucket: int,
+    save_fc1_gate_up: bool = False,
 ) -> tuple[int, ...]:
     (fc1_weight, fc1_scale), (fc2_weight, fc2_scale) = transformed_weights
     return tuple(
         tensor.data_ptr() for tensor in (fc1_weight, fc1_scale, fc2_weight, fc2_scale)
-    ) + (graph_output.data_ptr(), compile_bucket)
+    ) + (graph_output.data_ptr(), compile_bucket, 1 if save_fc1_gate_up else 0)
+
+
+def _get_or_create_frontend(
+    workspace: MegaMoESm120W8A8Workspace,
+    transformed_weights: TransformedWeights,
+    graph_output: torch.Tensor,
+    *,
+    save_fc1_gate_up: bool = False,
+) -> MegaMoESm120W8A8Frontend:
+    weight_key = _frontend_graph_cache_key(
+        transformed_weights,
+        graph_output,
+        workspace._compile_bucket,
+        save_fc1_gate_up=save_fc1_gate_up,
+    )
+    frontend = workspace._frontends.get(weight_key)
+    if frontend is None:
+        frontend = MegaMoESm120W8A8Frontend(
+            workspace,
+            compile_bucket=workspace._compile_bucket,
+            control_group=workspace._control_group,
+            save_fc1_gate_up=save_fc1_gate_up,
+        )
+        workspace._frontends[weight_key] = frontend
+    return frontend
 
 
 def run_split_mega_moe(
@@ -1880,17 +1927,12 @@ def run_split_mega_moe(
         raise RuntimeError("W8A8 workspace has been destroyed")
     (fc1_weight, fc1_scale), (fc2_weight, fc2_scale) = transformed_weights
     graph_output = workspace.output if output is None else output
-    weight_key = _frontend_graph_cache_key(
-        transformed_weights, graph_output, workspace._compile_bucket
+    frontend = _get_or_create_frontend(
+        workspace,
+        transformed_weights,
+        graph_output,
+        save_fc1_gate_up=False,
     )
-    frontend = workspace._frontends.get(weight_key)
-    if frontend is None:
-        frontend = MegaMoESm120W8A8Frontend(
-            workspace,
-            compile_bucket=workspace._compile_bucket,
-            control_group=workspace._control_group,
-        )
-        workspace._frontends[weight_key] = frontend
     inputs = MegaMoESm120W8A8Inputs(
         activation=workspace.x[: workspace._compile_bucket],
         activation_scale=workspace.x_scale[: workspace._compile_bucket],
@@ -1905,6 +1947,87 @@ def run_split_mega_moe(
     return frontend.run(inputs)
 
 
+def run_split_mega_moe_with_saved_fc1(
+    workspace: MegaMoESm120W8A8Workspace,
+    transformed_weights: TransformedWeights,
+    *,
+    expert_counts: list[int] | None = None,
+    output: torch.Tensor | None = None,
+) -> tuple[
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    int,
+]:
+    """Save packed FC1 snapshots and pool routing for Split-MegaMoE backward."""
+    if workspace._destroyed:
+        raise RuntimeError("W8A8 workspace has been destroyed")
+    (fc1_weight, fc1_scale), (fc2_weight, fc2_scale) = transformed_weights
+    graph_output = workspace.output if output is None else output
+    frontend = _get_or_create_frontend(
+        workspace,
+        transformed_weights,
+        graph_output,
+        save_fc1_gate_up=True,
+    )
+    inputs = MegaMoESm120W8A8Inputs(
+        activation=workspace.x[: workspace._compile_bucket],
+        activation_scale=workspace.x_scale[: workspace._compile_bucket],
+        topk_ids=workspace.topk_ids[: workspace._compile_bucket],
+        topk_weights=workspace.topk_weights[: workspace._compile_bucket],
+        fc1_weight=fc1_weight,
+        fc1_weight_scale=fc1_scale,
+        fc2_weight=fc2_weight,
+        fc2_weight_scale=fc2_scale,
+        output=graph_output[: workspace._compile_bucket],
+    )
+    execution = frontend._ensure_execution()
+    k1 = execution.bundle.k1
+    local_ws = execution.local_workspace
+    local_experts = int(k1.num_experts_per_rank)
+    pool_cap = int(k1.pool_token_capacity)
+    k_inter = int(k1.intermediate_downproj)
+    pad_block = int(k1.token_padding_block)
+
+    counts_off = int(k1._local_offsets["fc1_expert_counts_save"])
+    gu_off = int(k1._local_offsets["fc1_gate_up_save"])
+    tw_off = int(k1._local_offsets["l1_topk_weights_buffer"])
+    meta_off = int(k1._local_offsets["token_src_metadata"])
+
+    expert_counts_view = local_ws[counts_off : counts_off + local_experts * 4].view(
+        torch.int32
+    )
+    # The compiled graph always reads the same descriptor. Each autograd
+    # context owns its own backing storage, even across multiple live forwards.
+    rows = pool_cap
+    if expert_counts is not None:
+        if len(expert_counts) != local_experts or any(c < 0 for c in expert_counts):
+            raise ValueError("invalid per-expert training counts")
+        rows = sum((c + pad_block - 1) // pad_block * pad_block for c in expert_counts)
+        if rows > pool_cap:
+            raise ValueError("saved FC1 rows exceed the K1 pool capacity")
+    gate_up_packed_view = torch.empty(
+        (rows, k_inter), dtype=torch.int32, device=local_ws.device
+    )
+    descriptor = local_ws[gu_off : gu_off + 16].view(torch.int64)
+    descriptor[0].fill_(gate_up_packed_view.data_ptr())
+    descriptor[1].fill_(rows)
+    out = frontend.run(inputs)
+    pool_topk_w_view = local_ws[tw_off : tw_off + pool_cap * 4].view(torch.float32)
+    pool_src_meta_view = local_ws[meta_off : meta_off + pool_cap * 8].view(torch.int64)
+
+    return (
+        out,
+        gate_up_packed_view,
+        pool_topk_w_view,
+        pool_src_meta_view,
+        expert_counts_view,
+        pad_block,
+    )
+
+
 __all__ = [
     "COMM_BACKENDS",
     "DECODE_GRAPH_COMPILE_BUCKETS",
@@ -1914,6 +2037,7 @@ __all__ = [
     "allocate_workspace",
     "discover_ep_topology",
     "run_split_mega_moe",
+    "run_split_mega_moe_with_saved_fc1",
     "select_comm_backend",
     "select_graph_compile_bucket",
     "select_xnuma_early_forwarder",
